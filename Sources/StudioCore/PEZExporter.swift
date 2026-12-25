@@ -1,12 +1,9 @@
-import CoreGraphics
 import Foundation
-import ImageIO
-import UniformTypeIdentifiers
 import Darwin
 
 public enum PEZExporter {
     private static func failure(_ message: String) -> NSError {
-        NSError(domain: "TouchBridge.Export", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        NSError(domain: StudioBrand.exportErrorDomain, code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     public static func export(project: ChartProject, audioURL: URL, destination: URL) throws {
@@ -24,7 +21,7 @@ public enum PEZExporter {
         defer { try? fm.removeItem(at: staging) }
         let music = "music." + ext, archive = staging.appendingPathComponent("export.zip")
         try fm.copyItem(at: source, to: staging.appendingPathComponent(music))
-        try cover(staging.appendingPathComponent("cover.png"))
+        try ChartCover.write(project, to: staging.appendingPathComponent("cover.png"))
         let line: (String) -> String = { $0.components(separatedBy: .newlines).joined(separator: " ") }
         let info = ["#", "Name: " + line(project.title), "Composer: " + line(project.composer),
                     "Charter: " + line(project.charter), "Level: " + line(project.difficulty),
@@ -76,27 +73,8 @@ public enum PEZExporter {
                                     "eventLayers":[layer], "notes":notes]
         let meta: [String: Any] = ["RPEVersion":150, "offset":0, "name":project.title, "song":music,
                                    "background":"cover.png", "composer":project.composer, "charter":project.charter,
-                                   "level":project.difficulty, "illustrator":"TouchBridge Studio"]
+                                   "level":project.difficulty, "illustrator":StudioBrand.displayName]
         return ["META":meta, "BPMList":[["bpm":project.bpm, "startTime":[0,0,1]]],
                 "judgeLineGroup":["Default"], "judgeLineList":[judge]]
-    }
-
-    private static func cover(_ url: URL) throws {
-        let w = 512, h = 288
-        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
-        else { throw failure("无法生成封面。") }
-        ctx.setFillColor(red: 0.08, green: 0.10, blue: 0.12, alpha: 1)
-        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        for i in 0..<32 {
-            let height = 16 + (sin(Double(i)*0.42)+1)*48 + (cos(Double(i)*1.28)+1)*14
-            ctx.setFillColor(red: 0.43, green: 0.84, blue: 0.73, alpha: 1)
-            let x = CGFloat(21 + i * 15)
-            ctx.fill(CGRect(x: x, y: 144 - CGFloat(height)/2, width: 6, height: CGFloat(height)))
-        }
-        guard let img = ctx.makeImage(), let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)
-        else { throw failure("无法写入封面。") }
-        CGImageDestinationAddImage(dest, img, nil)
-        guard CGImageDestinationFinalize(dest) else { throw failure("无法完成封面。") }
     }
 }

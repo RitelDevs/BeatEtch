@@ -3,6 +3,21 @@ import XCTest
 @testable import StudioCore
 
 final class ProjectStoreTests: XCTestCase {
+    func testLegacyStudioManifestKeepsItsCreditsAfterResave() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".tbstudio")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let legacy = """
+        {"version":1,"chart":{"title":"Pulse Study","composer":"TouchBridge Studio","charter":"Studio",
+        "difficulty":"Practice","bpm":120,"notes":[]}}
+        """
+        try Data(legacy.utf8).write(to: directory.appendingPathComponent("project.json"))
+        let original = try ProjectStore.read(from: directory).project
+        XCTAssertEqual(original.composer, "TouchBridge Studio")
+        try ProjectStore.write(original, audioURL: nil, audioName: nil, to: directory)
+        XCTAssertEqual(try ProjectStore.read(from: directory).project, original)
+    }
+
     func testResaveAfterMoveAndFailedSavePreservesExistingProject() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

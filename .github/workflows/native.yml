@@ -1,4 +1,4 @@
-name: Native Studio
+name: BeatEtch macOS
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
@@ -9,4 +9,4 @@ jobs:
       - uses: actions/checkout@v4
       - run: swift test
       - run: ./scripts/build-app.sh
-      - run: codesign --verify --strict "dist/TouchBridge Studio.app"
+      - run: codesign --verify --strict dist/BeatEtch.app

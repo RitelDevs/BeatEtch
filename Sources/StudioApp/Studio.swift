@@ -6,25 +6,56 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    @Published private(set) var project = ChartProject()
+    @Published private(set) var project = ChartProject() {
+        didSet { if isPlaying && !isRecording { refreshMonitor() } }
+    }
     @Published var selected: UUID?
     @Published private(set) var currentTime = 0.0
     @Published private(set) var duration = 0.0
     @Published private(set) var isPlaying = false
     @Published private(set) var isRecording = false
     @Published private(set) var audioName = ""
-    @Published var subdivision = 4
+    @Published var subdivision = 4 {
+        didSet { if isDrafting { previewPhrase() } }
+    }
     @Published var status = "就绪"
     @Published private(set) var activeTouches: [Int: CGPoint] = [:]
     @Published private(set) var dirty = false
     @Published private(set) var canUndo = false
     @Published private(set) var canRedo = false
+    @Published private(set) var isDemo = false
+    @Published private(set) var isPreparingDemo = false
+    @Published private(set) var isAnalyzing = false
+    @Published private(set) var analysis: AudioAnalysis?
+    @Published private(set) var analysisError: String?
+    @Published private(set) var loopRange: Range<Double>?
+    @Published private(set) var draft: RhythmDraft? {
+        didSet { if isPlaying { refreshMonitor() } }
+    }
+    @Published var monitorEnabled = true {
+        didSet { if isPlaying { refreshMonitor() } }
+    }
+    @Published var shape = PhraseShape.alternate {
+        didSet { if isDrafting { previewPhrase() } }
+    }
+    @Published var density = PhraseDensity.regular {
+        didSet { if isDrafting { previewPhrase() } }
+    }
+    @Published private(set) var timing: (time: Double, error: Double)?
 
     var projectName: String { projectURL?.deletingPathExtension().lastPathComponent ?? project.title }
     var hasAudio: Bool { player != nil }
+    var isDrafting: Bool { draft != nil }
+    var draftNotes: [ChartNote] { draft?.notes ?? [] }
+    var visibleNotes: [ChartNote] { draft?.remaining ?? project.notes }
+    var canEdit: Bool { !isRecording && !isDrafting }
+    private var analysisTask: Task<AudioAnalysis, Error>?
+    private var demoTrack: DemoTrack?
+    private var mediaID = UUID()
     private var history: [ChartProject] = [], future: [ChartProject] = []
     private var takeStart: ChartProject?
     private var recorder = GestureRecorder()
+    private let monitor = NoteMonitor()
     private var player: AVAudioPlayer?
     private var audioURL: URL?, projectURL: URL?
     private var timer: Timer?
@@ -35,8 +66,8 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func updateFlags() {
         dirty = audioChanged || project != savedProject
-        canUndo = !history.isEmpty && !isRecording
-        canRedo = !future.isEmpty && !isRecording
+        canUndo = !history.isEmpty && canEdit
+        canRedo = !future.isEmpty && canEdit
     }
 
     private func remember(_ old: ChartProject) {
@@ -46,7 +77,7 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func updateMetadata(_ change: (inout ChartProject) -> Void) {
-        guard !isRecording else { return }
+        guard canEdit else { return }
         var next = project
         change(&next)
         guard next != project else { return }
@@ -60,24 +91,26 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    func addNote(at time: Double, x: Double) {
-        guard !isRecording, time.isFinite, x.isFinite else { return }
-        let note = quantize(ChartNote(kind: .tap, start: max(0, time), x: min(1, max(0, x))),
-                            bpm: project.bpm, subdivision: subdivision)
-        updateMetadata { $0.notes.append(note) }; selected = note.id
+    func addNote(at time: Double, x: Double, kind: NoteKind = .tap) {
+        guard canEdit, time.isFinite, x.isFinite else { return }
+        let raw = ChartNote(kind: kind, start: max(0, time), duration: kind == .hold ? 60 / project.bpm : 0,
+                            x: min(1, max(0, x)))
+        let note = fitToSong(quantize(raw, bpm: project.bpm, subdivision: subdivision), duration: duration)
+        updateMetadata { $0.notes.append(note) }
+        if project.notes.last?.id == note.id { selected = note.id }
     }
 
     func deleteSelected() {
-        guard !isRecording, let id = selected else { return }
+        guard canEdit, let id = selected else { return }
         updateMetadata { $0.notes.removeAll { $0.id == id } }; selected = nil
     }
 
     func undo() {
-        guard !isRecording, let previous = history.popLast() else { return }
+        guard canEdit, let previous = history.popLast() else { return }
         future.append(project); project = previous; selected = nil; updateFlags()
     }
     func redo() {
-        guard !isRecording, let next = future.popLast() else { return }
+        guard canEdit, let next = future.popLast() else { return }
         history.append(project); project = next; selected = nil; updateFlags()
     }
 
@@ -85,12 +118,95 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         player?.delegate = nil; player?.stop()
         player = next; next?.delegate = self
         audioURL = url; audioName = name ?? ""; duration = next?.duration ?? 0; currentTime = 0
+        mediaID = UUID()
+        isDemo = false; loopRange = nil; draft = nil; timing = nil; selected = nil
+        analyzeAudio()
+    }
+
+    private func analyzeAudio() {
+        analysisTask?.cancel()
+        analysis = nil; analysisError = nil; isAnalyzing = false
+        guard let audioURL else { return }
+        isAnalyzing = true
+        let source = mediaID
+        let work = Task.detached(priority: .utility) { try AudioAnalysis.analyze(audioURL) }
+        analysisTask = work
+        Task { [weak self] in
+            let result = await work.result
+            guard let self, source == self.mediaID, !work.isCancelled else { return }
+            self.isAnalyzing = false
+            self.analysisTask = nil
+            switch result {
+            case .success(let analysis): self.analysis = analysis
+            case .failure(let error): self.analysisError = error.localizedDescription
+            }
+        }
+    }
+
+    func closeSession() {
+        stop()
+        analysisTask?.cancel()
+        demoTrack = nil
+    }
+
+    func openDemo() async {
+        guard !isPreparingDemo, canEdit else { return }
+        isPreparingDemo = true
+        defer { isPreparingDemo = false }
+        let source = mediaID
+        do {
+            if demoTrack == nil {
+                demoTrack = try await Task.detached(priority: .userInitiated) { try DemoTrack() }.value
+            }
+            guard source == mediaID, canEdit, let url = demoTrack?.url else { return }
+            let next = try Self.prepare(url)
+            stop()
+            guard permitDiscard() else { return }
+            install(next, url: url, name: "夜航.wav")
+            project = StudioDemo.project; projectURL = nil; isDemo = true
+            resetEdits(); status = "示例已就绪，按空格播放"
+        } catch { status = "无法载入示例：" + error.localizedDescription }
+    }
+
+    func previewPhrase() {
+        guard !isRecording, let analysis, duration > 0 else { return }
+        let range = loopRange ?? 0..<duration
+        let proposal = RhythmDraft(project: project, onsets: analysis.onsets, range: range,
+                                   subdivision: subdivision, shape: shape, density: density)
+        guard !proposal.notes.isEmpty else {
+            draft = nil; updateFlags(); status = "这段没有可用的节奏点，请扩大范围或关闭吸附"
+            return
+        }
+        draft = proposal; selected = nil; updateFlags()
+        status = "正在预览草稿，原谱未改动"
+    }
+
+    func discardPhrase() {
+        guard isDrafting else { return }
+        draft = nil; updateFlags(); status = "已取消草稿"
+    }
+
+    func applyPhrase() {
+        guard let draft, !isRecording else { return }
+        self.draft = nil
+        updateMetadata { $0.notes = draft.remaining + draft.notes }
+        selected = draft.notes.first?.id
+        status = "已写入 \(draft.notes.count) 个音符，可按 ⌘Z 撤销"
     }
 
     @discardableResult
     func loadAudio(_ url: URL) throws -> Bool {
+        guard !isDrafting else { status = "请先写入或取消草稿"; return false }
         let next = try Self.prepare(url)
         stop()
+        if isDemo {
+            guard permitDiscard() else { return false }
+            project = ChartProject(); projectURL = nil; resetEdits()
+        }
+        if project == ChartProject(), projectURL == nil {
+            let title = url.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty { project.title = title }
+        }
         install(next, url: url, name: url.lastPathComponent)
         audioChanged = true; updateFlags(); status = "已导入音乐"
         return true
@@ -98,13 +214,15 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private static func prepare(_ url: URL) throws -> AVAudioPlayer {
         let next = try AVAudioPlayer(contentsOf: url)
-        guard next.duration.isFinite, next.duration > 0, next.prepareToPlay() else {
+        guard next.duration.isFinite, next.duration > 0, next.duration <= ChartProject.maximumTime,
+              next.prepareToPlay() else {
             throw NSError(domain: "Studio", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法播放此音频。"])
         }
         return next
     }
 
     func importAudio() {
+        guard !isDrafting else { return }
         stop()
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.audio]; panel.prompt = "导入音乐"
@@ -112,6 +230,7 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         do { try loadAudio(url) } catch { status = "导入失败：" + error.localizedDescription }
     }
     func newProject() {
+        guard !isDrafting else { return }
         stop()
         guard permitDiscard() else { return }
         install(nil, url: nil, name: nil); project = ChartProject(); projectURL = nil
@@ -122,6 +241,7 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         audioChanged = false; updateFlags()
     }
     func openProject() {
+        guard !isDrafting else { return }
         stop()
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.studioProject]
@@ -129,11 +249,12 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if panel.runModal() == .OK, let url = panel.url { openURL(url) }
     }
     func openURL(_ url: URL) {
+        guard !isDrafting else { status = "请先写入或取消草稿"; return }
         stop()
+        guard permitDiscard() else { return }
         do {
             let loaded = try ProjectStore.read(from: url)
             let next = try loaded.audioURL.map(Self.prepare)
-            guard permitDiscard() else { return }
             project = loaded.project; projectURL = url
             install(next, url: loaded.audioURL, name: loaded.audioName)
             resetEdits(); status = "已打开工程"
@@ -141,6 +262,7 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
     func saveProject() { _ = persist() }
     private func persist() -> Bool {
+        guard !isDrafting else { status = "请先写入或取消草稿"; return false }
         stop()
         let destination: URL
         if let url = projectURL { destination = url }
@@ -154,7 +276,8 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         do {
             try ProjectStore.write(project, audioURL: audioURL, audioName: audioName, to: destination)
             let stored = try ProjectStore.read(from: destination)
-            projectURL = destination; audioURL = stored.audioURL
+            projectURL = destination; audioURL = stored.audioURL; isDemo = false
+            if isAnalyzing { analyzeAudio() }
             savedProject = project; audioChanged = false; updateFlags(); status = "工程已保存"
             return true
         } catch { status = "保存失败：" + error.localizedDescription; return false }
@@ -164,6 +287,14 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         return s.isEmpty ? "Untitled" : String(s.prefix(80))
     }
     func permitDiscard() -> Bool {
+        if isDrafting {
+            let alert = NSAlert()
+            alert.messageText = "草稿尚未写入谱面"
+            alert.informativeText = "继续编辑可以试听或写入草稿。"
+            alert.addButton(withTitle: "继续编辑"); alert.addButton(withTitle: "丢弃草稿")
+            guard alert.runModal() == .alertSecondButtonReturn else { return false }
+            discardPhrase()
+        }
         guard dirty else { return true }
         let alert = NSAlert()
         alert.messageText = "保存工程更改？"; alert.informativeText = projectName
@@ -175,6 +306,7 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
     func exportPEZ() {
+        guard !isDrafting else { status = "请先写入或取消草稿"; return }
         stop()
         guard let audioURL else { status = "请先导入音乐"; return }
         let panel = NSSavePanel()
@@ -189,13 +321,44 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func togglePlayback() { if isPlaying { stop() } else { play(record: false) } }
     func toggleRecording() {
+        guard !isDrafting else { status = "请先写入或取消草稿"; return }
         if isRecording { stop() }
         else { if isPlaying { stop() }; play(record: true) }
+    }
+
+    func setLoop(from first: Double, to last: Double) {
+        guard canEdit, hasAudio, first.isFinite, last.isFinite else { return }
+        let start = max(0, min(first, last)), end = min(duration, max(first, last))
+        guard end - start >= 0.2 else { status = "循环区域至少需要 0.2 秒"; return }
+        loopRange = start..<end
+        seek(start)
+    }
+
+    func toggleLoop() {
+        guard canEdit, hasAudio else { return }
+        if loopRange != nil { loopRange = nil; refreshMonitor(); return }
+        let bar = 240 / project.bpm
+        let start = max(0, min(floor(currentTime / bar) * bar, duration - bar))
+        setLoop(from: start, to: start + 4 * bar)
+    }
+
+    private func refreshMonitor(from start: Double? = nil) {
+        guard isPlaying, !isRecording, monitorEnabled, let player else { monitor.reset(); return }
+        do { try monitor.prepare() }
+        catch { monitorEnabled = false; status = "音符提示音不可用"; return }
+        let limit = loopRange?.upperBound ?? duration
+        monitor.reset(notes: visibleNotes, draft: draftNotes, range: min(start ?? currentTime, limit)..<limit)
+        monitor.schedule(now: player.deviceCurrentTime, songStart: songStart, deviceStart: deviceStart)
     }
 
     private func play(record: Bool) {
         guard let player else { status = "请先导入音乐"; return }
         if currentTime >= duration { currentTime = 0 }
+        if let loopRange, !loopRange.contains(currentTime) { currentTime = loopRange.lowerBound }
+        timing = nil
+        if monitorEnabled && !record {
+            do { try monitor.prepare() } catch { monitorEnabled = false }
+        }
         player.currentTime = currentTime
         let uptime = ProcessInfo.processInfo.systemUptime
         let device = player.deviceCurrentTime
@@ -205,7 +368,8 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         isPlaying = true; isRecording = record
         takeStart = record ? project : nil; updateFlags()
         status = record ? "录制中" : "播放中"
-        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+        refreshMonitor()
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         self.timer = timer; RunLoop.main.add(timer, forMode: .common)
@@ -213,17 +377,43 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func tick() {
         guard isPlaying, let player else { return }
-        currentTime = min(duration, songStart + max(0, player.deviceCurrentTime - deviceStart))
-        if currentTime >= duration { stop(atEnd: true) }
+        let device = player.deviceCurrentTime
+        let time = songStart + max(0, device - deviceStart)
+        if let loopRange, time >= loopRange.upperBound {
+            finishRegion(loopRange, player: player)
+        } else if time >= duration { stop(atEnd: true) }
+        else {
+            currentTime = time
+            monitor.schedule(now: device, songStart: songStart, deviceStart: deviceStart)
+        }
+    }
+
+    private func finishRegion(_ range: Range<Double>, player: AVAudioPlayer) {
+        if isRecording {
+            stop(); currentTime = range.lowerBound
+            status = "选区录制完成，可按空格循环试听"
+            return
+        }
+        timing = nil
+        let deviceNow = player.deviceCurrentTime
+        let overflow = max(0, songStart + (deviceNow - deviceStart) - range.upperBound)
+        let target = range.lowerBound + overflow.truncatingRemainder(dividingBy: range.upperBound - range.lowerBound)
+        player.currentTime = target
+        if !player.isPlaying && !player.play() { stop(); status = "无法继续循环播放"; return }
+        currentTime = target; songStart = target
+        deviceStart = deviceNow; uptimeStart = ProcessInfo.processInfo.systemUptime
+        refreshMonitor(from: range.lowerBound)
     }
     func stop(atEnd: Bool = false) {
         cancelTouches()
         guard isPlaying else { return }
         if let player {
-            currentTime = atEnd ? duration : min(duration, songStart + max(0, player.deviceCurrentTime - deviceStart))
+            let limit = loopRange?.upperBound ?? duration
+            currentTime = atEnd ? limit : min(limit, songStart + max(0, player.deviceCurrentTime - deviceStart))
             player.pause()
         }
         timer?.invalidate(); timer = nil
+        monitor.reset()
         let recorded = isRecording
         isRecording = false; isPlaying = false
         if let before = takeStart, before != project { remember(before) }
@@ -234,6 +424,7 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.player === player, self.isPlaying,
                   !player.isPlaying, player.deviceCurrentTime >= self.deviceStart else { return }
+            if flag, let loopRange = self.loopRange { self.finishRegion(loopRange, player: player); return }
             self.stop(atEnd: flag)
             if !flag { self.status = "音频播放中断" }
         }
@@ -242,22 +433,40 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard time.isFinite, !isRecording else { return }
         let resume = isPlaying
         if resume { stop() }
-        currentTime = min(hasAudio ? duration : max(0, time), max(0, time))
+        var target = min(hasAudio ? duration : ChartProject.maximumTime, max(0, time))
+        if let range = loopRange, !range.contains(target) {
+            if isDrafting { target = range.lowerBound } else { loopRange = nil }
+        }
+        timing = nil; currentTime = target
         player?.currentTime = currentTime
         if resume && currentTime < duration { play(record: false) }
     }
+    func cancelTouch(_ id: Int) { recorder.cancel(id: id); activeTouches[id] = nil }
     func cancelTouches() { recorder.cancelAll(); activeTouches.removeAll() }
     private func songTime(_ uptime: Double) -> Double? {
         guard isRecording, uptime >= uptimeStart else { return nil }
-        return min(duration, songStart + uptime - uptimeStart)
+        return min(loopRange?.upperBound ?? duration, songStart + (uptime - uptimeStart))
     }
     func touchBegan(_ id: Int, _ point: CGPoint, _ uptime: Double) {
+        guard (0...1).contains(point.x), (0...1).contains(point.y) else { return }
         activeTouches[id] = point
-        guard let t = songTime(uptime), t < duration else { return }
+        if isPlaying && !isRecording && uptime >= uptimeStart {
+            let time = songStart + (uptime - uptimeStart)
+            let lane = min(7, Int(point.x * 8))
+            var closest = 0.18
+            for group in [visibleNotes, draftNotes] {
+                for note in group where abs(note.start - time) < abs(closest) && min(7, Int(note.x * 8)) == lane {
+                    if let loopRange, !loopRange.contains(note.start) { continue }
+                    closest = time - note.start
+                }
+            }
+            timing = abs(closest) < 0.18 ? (time, closest) : nil
+        }
+        guard let t = songTime(uptime), t < (loopRange?.upperBound ?? duration) else { return }
         recorder.begin(id: id, x: point.x, y: point.y, time: t)
     }
     func touchMoved(_ id: Int, _ point: CGPoint, _ uptime: Double) {
-        guard activeTouches[id] != nil else { return }
+        guard activeTouches[id] != nil, (0...1).contains(point.x), (0...1).contains(point.y) else { return }
         activeTouches[id] = point
         guard let t = songTime(uptime) else { return }
         recorder.move(id: id, x: point.x, y: point.y, time: t)
@@ -266,9 +475,21 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         activeTouches[id] = nil
         guard let t = songTime(uptime),
               let note = recorder.end(id: id, x: point.x, y: point.y, time: t) else { return }
-        project.notes.append(quantize(note, bpm: project.bpm, subdivision: subdivision))
+        let range = loopRange ?? 0..<duration
+        project.notes.append(recordedNote(note, bpm: project.bpm, subdivision: subdivision, in: range))
         selected = note.id; dirty = true
     }
+}
+
+private final class DemoTrack: Sendable {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(StudioBrand.name)-\(UUID().uuidString).wav")
+
+    init() throws {
+        do { try StudioDemo.writeAudio(to: url) }
+        catch { try? FileManager.default.removeItem(at: url); throw error }
+    }
+
+    deinit { try? FileManager.default.removeItem(at: url) }
 }
 
 extension UTType {

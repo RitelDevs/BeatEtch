@@ -51,7 +51,7 @@ public enum ProjectStore {
         try chart.validate()
         let fm = FileManager.default
         // Stage alongside the destination; on failure the previous project stays intact.
-        let staging = url.deletingLastPathComponent().appendingPathComponent(".tb-" + UUID().uuidString)
+        let staging = url.deletingLastPathComponent().appendingPathComponent(".beatetch-" + UUID().uuidString)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: staging) }
         let stored = try audioURL.map { src -> String in

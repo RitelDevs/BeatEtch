@@ -63,7 +63,8 @@ final class ContactSurface: NSView {
     @objc private func lostFocus() { resetContacts() }
 
     private func resetContacts() {
-        if !fingers.isEmpty || mouseIsDown { studio?.cancelTouches() }
+        for finger in fingers { studio?.cancelTouch(finger.id) }
+        if mouseIsDown { studio?.cancelTouch(0) }
         fingers.removeAll()
         mouseIsDown = false
     }
@@ -109,6 +110,7 @@ final class ContactSurface: NSView {
 
     // Explicit input modes prevent a tap-to-click from being counted twice.
     override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(nil)
         guard mode == .mouse, !mouseIsDown else { return }
         mouseIsDown = true
         studio?.touchBegan(0, position(event), event.timestamp)

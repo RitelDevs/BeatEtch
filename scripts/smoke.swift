@@ -17,7 +17,7 @@ enum StudioSmoke {
         let studio = Studio()
         try studio.loadAudio(source)
         precondition(abs(studio.duration - 8) < 0.02)
-        studio.updateMetadata { $0.title = "Pulse Study"; $0.composer = "TouchBridge Studio"; $0.charter = "Studio"; $0.difficulty = "Practice" }
+        studio.updateMetadata { $0.title = "Pulse Study"; $0.composer = StudioBrand.name; $0.charter = StudioBrand.chineseName; $0.difficulty = "Practice" }
         studio.toggleRecording()
         precondition(studio.isRecording, "audio device failed to start a take")
         try await Task.sleep(nanoseconds: 150_000_000)
@@ -49,6 +49,54 @@ enum StudioSmoke {
         try ProjectStore.write(chart, audioURL: contents.audioURL, audioName: contents.audioName, to: doc)
         try PEZExporter.export(project: chart, audioURL: contents.audioURL!, destination: out.appendingPathComponent("Pulse Study.pez"))
         print("PASS: audio clock, polyphonic take, cancel, undo/redo, portable save, reopen, resave, PEZ.")
+        try await verifyWorkshop(replacement: contents.audioURL!)
+    }
+
+    static func verifyWorkshop(replacement: URL) async throws {
+        let studio = Studio()
+        defer { studio.closeSession() }
+        await studio.openDemo()
+        for _ in 0..<500 where studio.isAnalyzing { try await Task.sleep(nanoseconds: 10_000_000) }
+        precondition(studio.isDemo && studio.analysis?.suggestedBPM == 128)
+        let original = studio.project
+        studio.setLoop(from: 4.5, to: 0.75)
+        studio.previewPhrase()
+        let alternate = studio.draftNotes.map(\.x)
+        studio.shape = .wave
+        precondition(!alternate.isEmpty && studio.draftNotes.map(\.x) != alternate)
+        precondition(studio.visibleNotes == original.notes.filter { !(0.75..<4.5).contains($0.start) })
+        precondition(studio.draftNotes.allSatisfy { $0.start >= 0.75 && $0.start + $0.duration <= 4.5 })
+        studio.toggleRecording(); studio.addNote(at: 1.5, x: 0.4)
+        precondition(!studio.isRecording && !studio.dirty && studio.project == original)
+        studio.discardPhrase()
+        precondition(!studio.canUndo && studio.visibleNotes == original.notes)
+        studio.previewPhrase()
+        let proposed = studio.visibleNotes + studio.draftNotes
+        studio.applyPhrase()
+        precondition(studio.dirty && studio.project.notes == proposed)
+        try studio.project.validate()
+        studio.undo(); precondition(studio.project == original && !studio.dirty)
+        studio.redo(); precondition(studio.project.notes == proposed)
+        studio.undo()
+        studio.setLoop(from: 0.2, to: 0.56)
+        studio.togglePlayback()
+        try await Task.sleep(nanoseconds: 620_000_000)
+        precondition(studio.isPlaying && studio.monitorEnabled && (0.2..<0.56).contains(studio.currentTime))
+        studio.monitorEnabled = false
+        studio.stop()
+        try studio.loadAudio(replacement)
+        precondition(studio.project.notes.isEmpty && !studio.isDemo && studio.loopRange == nil)
+        studio.setLoop(from: 0, to: 0.35)
+        studio.toggleRecording()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let time = ProcessInfo.processInfo.systemUptime
+        let point = CGPoint(x: 0.0625, y: 0.08)
+        studio.touchBegan(-1, point, time)
+        studio.touchEnded(-1, point, time + 0.04)
+        try await Task.sleep(nanoseconds: 480_000_000)
+        precondition(!studio.isPlaying && studio.currentTime == 0 && studio.project.notes.count == 1)
+        studio.undo(); precondition(studio.project.notes.isEmpty)
+        print("PASS: demo, analysis, non-destructive draft, region replacement, cue playback, looping, punch-out.")
     }
     static func synthesize(to url: URL) throws {
         let rate = 22050.0

@@ -4,6 +4,22 @@ import XCTest
 @testable import StudioCore
 
 final class PEZTests: XCTestCase {
+    func testCoverReflectsNotesRatherThanTransientIdentifiers() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: file) }
+        var chart = ChartProject()
+        chart.title = "夜航"
+        chart.notes = [ChartNote(kind: .tap, start: 1, x: 0.2), ChartNote(kind: .drag, start: 2, x: 0.4)]
+        try ChartCover.write(chart, to: file)
+        let original = try Data(contentsOf: file)
+        chart.notes[0] = ChartNote(kind: .tap, start: 1, x: 0.2)
+        try ChartCover.write(chart, to: file)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        chart.notes[0] = ChartNote(kind: .hold, start: 0.75, duration: 0.5, x: 0.9)
+        try ChartCover.write(chart, to: file)
+        XCTAssertNotEqual(try Data(contentsOf: file), original)
+    }
+
     func testExportIsSelfContainedAndPreservesBeatsAndKinds() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -33,9 +49,13 @@ final class PEZTests: XCTestCase {
         XCTAssertTrue(info.contains("Music: music.wav")); XCTAssertTrue(info.contains("Chart: chart.json"))
         XCTAssertEqual(try Data(contentsOf: entries.appendingPathComponent("music.wav")), bytes)
         let image = try XCTUnwrap(CGImageSourceCreateWithURL(entries.appendingPathComponent("cover.png") as CFURL, nil))
-        XCTAssertNotNil(CGImageSourceCreateImageAtIndex(image, 0, nil))
+        let cover = try XCTUnwrap(CGImageSourceCreateImageAtIndex(image, 0, nil))
+        XCTAssertEqual(cover.width, 1280)
+        XCTAssertEqual(cover.height, 720)
         let content = try Data(contentsOf: entries.appendingPathComponent("chart.json"))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: content) as? [String: Any])
+        let metadata = try XCTUnwrap(json["META"] as? [String: Any])
+        XCTAssertEqual(metadata["illustrator"] as? String, "BeatEtch · 律纹")
         let line = try XCTUnwrap((json["judgeLineList"] as? [[String: Any]])?.first)
         let notes = try XCTUnwrap(line["notes"] as? [[String: Any]])
         XCTAssertEqual(notes.compactMap { $0["type"] as? Int }, [1,2,3,4])

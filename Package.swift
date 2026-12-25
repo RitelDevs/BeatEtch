@@ -2,8 +2,8 @@
 import PackageDescription
 
 let package = Package(
-    name: "TouchBridgeStudio", platforms: [.macOS(.v14)],
-    products: [.executable(name: "TouchBridgeStudio", targets: ["StudioApp"])],
+    name: "BeatEtch", platforms: [.macOS(.v14)],
+    products: [.executable(name: "BeatEtch", targets: ["StudioApp"])],
     targets: [
         .target(name: "StudioCore"),
         .executableTarget(name: "StudioApp", dependencies: ["StudioCore"]),

@@ -6,6 +6,56 @@ import StudioCore
 
 final class SessionTests: XCTestCase {
     @MainActor
+    func testPreviewIsNonDestructiveAndWritesOneUndoStep() async throws {
+        let studio = Studio()
+        await studio.openDemo()
+        defer { studio.closeSession() }
+        for _ in 0..<500 where studio.isAnalyzing { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(studio.analysis?.suggestedBPM, 128)
+        let original = studio.project
+        studio.setLoop(from: 4, to: 2)
+        XCTAssertEqual(studio.loopRange, 2..<4)
+        studio.previewPhrase()
+        XCTAssertFalse(studio.draftNotes.isEmpty)
+        XCTAssertTrue(studio.visibleNotes.allSatisfy { !(2..<4).contains($0.start) })
+        studio.addNote(at: 3, x: 0.6)
+        studio.updateMetadata { $0.title = "Blocked" }
+        studio.toggleRecording()
+        XCTAssertFalse(studio.isRecording)
+        studio.shape = .wave
+        studio.density = .dense
+        XCTAssertEqual(studio.project, original)
+        XCTAssertFalse(studio.dirty)
+        studio.discardPhrase()
+        XCTAssertEqual(studio.visibleNotes, original.notes)
+        XCTAssertFalse(studio.canUndo)
+        studio.previewPhrase()
+        let expected = studio.visibleNotes + studio.draftNotes
+        studio.applyPhrase()
+        XCTAssertEqual(studio.project.notes, expected)
+        XCTAssertTrue(studio.dirty)
+        studio.undo()
+        XCTAssertEqual(studio.project, original)
+        XCTAssertFalse(studio.dirty)
+        studio.redo()
+        XCTAssertEqual(studio.project.notes, expected)
+    }
+
+    @MainActor
+    func testDemoAndAsyncAnalysisDoNotLeakAcrossProjects() async throws {
+        let studio = Studio()
+        await studio.openDemo()
+        XCTAssertTrue(studio.isDemo)
+        studio.toggleLoop()
+        studio.newProject()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertNil(studio.analysis)
+        XCTAssertNil(studio.loopRange)
+        XCTAssertFalse(studio.isAnalyzing || studio.isDemo || studio.hasAudio)
+        XCTAssertEqual(studio.project, ChartProject())
+    }
+
+    @MainActor
     func testEditingValidationAndHistory() async throws {
         let studio = Studio()
         studio.subdivision = 4

@@ -2,8 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>dev.ritel.touchbridge.studio</string>
-  <key>CFBundleName</key><string>TouchBridge Studio</string>
-  <key>CFBundleExecutable</key><string>TouchBridgeStudio</string>
+  <key>CFBundleName</key><string>BeatEtch</string>
+  <key>CFBundleDisplayName</key><string>BeatEtch · 律纹</string>
+  <key>CFBundleIconFile</key><string>BeatEtch.icns</string>
+  <key>CFBundleExecutable</key><string>BeatEtch</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
@@ -11,7 +13,7 @@
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>CFBundleDocumentTypes</key><array><dict>
-    <key>CFBundleTypeName</key><string>TouchBridge 工程</string>
+    <key>CFBundleTypeName</key><string>BeatEtch 律纹工程</string>
     <key>CFBundleTypeRole</key><string>Editor</string>
     <key>LSHandlerRank</key><string>Owner</string>
     <key>LSItemContentTypes</key><array><string>dev.ritel.touchbridge.project</string></array>
@@ -20,7 +22,7 @@
   <key>UTExportedTypeDeclarations</key><array><dict>
     <key>UTTypeIdentifier</key><string>dev.ritel.touchbridge.project</string>
     <key>UTTypeConformsTo</key><array><string>com.apple.package</string></array>
-    <key>UTTypeDescription</key><string>TouchBridge 工程</string>
+    <key>UTTypeDescription</key><string>BeatEtch 律纹工程</string>
     <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>tbstudio</string></array></dict>
   </dict></array>
 </dict></plist>

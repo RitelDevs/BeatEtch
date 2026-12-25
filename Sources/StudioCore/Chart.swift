@@ -120,6 +120,8 @@ public struct GestureRecorder: Sendable {
         return ChartNote(kind: kind, start: track.start, duration: kind == .hold ? elapsed : 0, x: track.x)
     }
 
+    public mutating func cancel(id: Int) { tracks[id] = nil }
+
     public mutating func cancelAll() { tracks.removeAll(keepingCapacity: true) }
 
     private func coordinates(_ x: Double, _ y: Double) -> (Double, Double)? {
