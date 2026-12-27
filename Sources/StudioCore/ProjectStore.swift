@@ -25,6 +25,8 @@ public enum ProjectStore {
         }
     }
 
+    private struct GridSettings: Codable { let firstBeatSeconds: Double }
+    private static let gridName = "beatetch-grid.json"
     private static let manifestName = "project.json"
     private static func isPlain(_ url: URL, directory: Bool = false) throws -> Bool {
         let v = try url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
@@ -36,7 +38,13 @@ public enum ProjectStore {
         guard try isPlain(url, directory: true), try isPlain(file) else { throw Failure.invalidPackage }
         let m = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: file))
         guard m.version == 1 else { throw Failure.unsupportedVersion }
-        try m.chart.validate()
+        var chart = m.chart
+        let grid = url.appendingPathComponent(gridName)
+        if FileManager.default.fileExists(atPath: grid.path) {
+            guard try isPlain(grid) else { throw Failure.invalidPackage }
+            chart.firstBeatSeconds = try JSONDecoder().decode(GridSettings.self, from: Data(contentsOf: grid)).firstBeatSeconds
+        }
+        try chart.validate()
         let audio = try m.audio.map { name -> URL in
             guard name.range(of: #"^audio\.[A-Za-z0-9]{1,10}$"#, options: .regularExpression) != nil,
                   !name.contains("/") else { throw Failure.invalidPackage }
@@ -44,7 +52,7 @@ public enum ProjectStore {
             guard try isPlain(file) else { throw Failure.invalidPackage }
             return file
         }
-        return Contents(project: m.chart, audioURL: audio, audioName: m.audioName)
+        return Contents(project: chart, audioURL: audio, audioName: m.audioName)
     }
 
     public static func write(_ chart: ChartProject, audioURL: URL?, audioName: String?, to url: URL) throws {
@@ -66,6 +74,10 @@ public enum ProjectStore {
         encoder.outputFormatting = [.sortedKeys]
         try encoder.encode(Manifest(version: 1, chart: chart, audio: stored, audioName: audioName))
             .write(to: staging.appendingPathComponent(manifestName))
+        if chart.firstBeatSeconds != 0 {
+            try encoder.encode(GridSettings(firstBeatSeconds: chart.firstBeatSeconds))
+                .write(to: staging.appendingPathComponent(gridName))
+        }
         if fm.fileExists(atPath: url.path) {
             // Only replace our own packages, never an unrelated directory chosen by mistake.
             _ = try read(from: url)

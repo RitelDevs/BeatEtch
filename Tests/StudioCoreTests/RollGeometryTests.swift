@@ -18,6 +18,16 @@ struct RollGeometryTests {
         #expect(full.origin == 0 && full.span == 12)
     }
 
+    @Test func exactPageEdgesSurviveNonBinaryBeatLengths() {
+        // At 135 BPM, 64.nextDown / span rounds to 9, past the last playable page.
+        let last = RollGeometry(plot: plot, bpm: 135, bars: 4, playhead: 64, duration: 64)
+        #expect(last.origin == 8 * last.span)
+        #expect(last.contains(ChartNote(kind: .tap, start: 63, x: 0)))
+        #expect(last.contains(ChartNote(kind: .tap, start: 64, x: 0)))
+        let next = RollGeometry(plot: plot, bpm: 135, bars: 4, playhead: 64, duration: 72)
+        #expect(next.origin == 64)
+    }
+
     @Test func draggingHoldBodyPreservesGrabOffsetAndLength() throws {
         let page = RollGeometry(plot: plot, bpm: 120, bars: 2, playhead: 4.2, duration: 8)
         let note = ChartNote(kind: .hold, start: 3.9, duration: 1.2, x: 0.3)

@@ -1,5 +1,8 @@
 import Foundation
 
+// Subtraction of uptime anchors and grid phases can lose a few ulps at exact boundaries.
+public let songTimeTolerance = 1e-9
+
 public enum NoteKind: String, Codable, CaseIterable, Sendable {
     case tap, hold, flick, drag
 }
@@ -23,12 +26,13 @@ public struct ChartNote: Identifiable, Codable, Equatable, Sendable {
 }
 
 public enum ChartValidationError: LocalizedError, Equatable {
-    case emptyTitle, invalidTempo, duplicateNote(UUID), invalidPosition(UUID), invalidTiming(UUID)
+    case emptyTitle, invalidTempo, invalidFirstBeat, duplicateNote(UUID), invalidPosition(UUID), invalidTiming(UUID)
 
     public var errorDescription: String? {
         switch self {
         case .emptyTitle: return "请填写谱面名称。"
         case .invalidTempo: return "BPM 必须在 1 到 1000 之间。"
+        case .invalidFirstBeat: return "首拍时间必须在正负 24 小时内。"
         case .duplicateNote: return "工程中存在标识相同的音符。"
         case .invalidPosition: return "音符位置超出了触控板范围。"
         case .invalidTiming: return "音符时间无效。仅 Hold 可以有时长，且必须大于零。"
@@ -45,6 +49,10 @@ public struct ChartProject: Codable, Equatable, Sendable {
     public var difficulty = ""
     public var bpm = 120.0
     public var notes: [ChartNote] = []
+    // Editor-only metadata. ProjectStore keeps it outside the public v1 chart.
+    public var firstBeatSeconds = 0.0
+    public var grid: BeatGrid { BeatGrid(bpm: bpm, firstBeat: firstBeatSeconds) }
+    private enum CodingKeys: String, CodingKey { case title, composer, charter, difficulty, bpm, notes }
 
     public init() {}
 
@@ -53,16 +61,22 @@ public struct ChartProject: Codable, Equatable, Sendable {
             throw ChartValidationError.emptyTitle
         }
         guard Self.supportedTempo.contains(bpm) else { throw ChartValidationError.invalidTempo }
+        guard abs(firstBeatSeconds) <= Self.maximumTime else { throw ChartValidationError.invalidFirstBeat }
         var seen = Set<UUID>()
         for note in notes {
             guard seen.insert(note.id).inserted else { throw ChartValidationError.duplicateNote(note.id) }
-            guard (0.0...1.0).contains(note.x) else { throw ChartValidationError.invalidPosition(note.id) }
-            guard (0.0...Self.maximumTime).contains(note.start),
-                  note.duration.isFinite,
-                  (note.kind == .hold ? note.duration > 0 : note.duration == 0),
-                  note.start + note.duration <= Self.maximumTime else {
-                throw ChartValidationError.invalidTiming(note.id)
-            }
+            try note.validate()
+        }
+    }
+}
+
+extension ChartNote {
+    public func validate() throws {
+        guard (0.0...1.0).contains(x) else { throw ChartValidationError.invalidPosition(id) }
+        guard (0.0...ChartProject.maximumTime).contains(start), duration.isFinite,
+              (kind == .hold ? duration > 0 : duration == 0),
+              start + duration <= ChartProject.maximumTime else {
+            throw ChartValidationError.invalidTiming(id)
         }
     }
 }
@@ -115,7 +129,7 @@ public struct GestureRecorder: Sendable {
         } else if track.excursion >= 0.045 || (track.excursion >= 0.025 && track.path >= 0.12) {
             kind = .drag
         } else {
-            kind = elapsed >= 0.32 ? .hold : .tap
+            kind = elapsed >= 0.32 - songTimeTolerance ? .hold : .tap
         }
         return ChartNote(kind: kind, start: track.start, duration: kind == .hold ? elapsed : 0, x: track.x)
     }
@@ -132,18 +146,6 @@ public struct GestureRecorder: Sendable {
 
 /// The subdivision is the number of equal grid intervals per beat; zero leaves timing untouched.
 public func quantize(_ note: ChartNote, bpm: Double, subdivision: Int) -> ChartNote {
-    guard subdivision > 0, ChartProject.supportedTempo.contains(bpm),
-          (0.0...ChartProject.maximumTime).contains(note.start),
-          (0.0...ChartProject.maximumTime).contains(note.duration) else { return note }
-    let step = 60 / bpm / Double(subdivision)
-    let limit = ChartProject.maximumTime
-    let snap = { (value: Double) in min(limit, (value / step).rounded() * step) }
-    var result = note
-    result.start = snap(note.start)
-    if note.kind == .hold {
-        let end = min(limit, max(snap(note.start + note.duration), result.start + step))
-        if result.start >= end { result.start = max(0, end - step) }
-        result.duration = end - result.start
-    }
-    return result
+    guard ChartProject.supportedTempo.contains(bpm) else { return note }
+    return BeatGrid(bpm: bpm).quantized(note, subdivision: subdivision)
 }

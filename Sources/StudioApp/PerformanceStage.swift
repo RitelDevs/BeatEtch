@@ -52,16 +52,16 @@ struct PerformanceStage: View {
     }
 
     private var stageBar: some View {
-        let beat = Int(studio.currentTime * studio.project.bpm / 60)
+        let beat = studio.project.grid.index(at: studio.currentTime)
         return HStack(spacing: 10) {
             Image(systemName: studio.isRecording ? "record.circle" : "pianokeys.inverse")
                 .foregroundStyle(studio.isRecording ? Ink.coral : Ink.mint)
             Text(studio.isRecording ? "录制中" : (studio.isDrafting ? "草稿试奏" : "演奏台"))
                 .font(.system(size: 13, weight: .semibold))
-            Text(String(format: "%03d.%d", beat / 4 + 1, beat % 4 + 1)).font(Ink.mono).foregroundStyle(Ink.muted)
+            Text(String(format: "%03d.%d", BeatGrid.barNumber(beat), BeatGrid.beatNumber(beat))).font(Ink.mono).foregroundStyle(Ink.muted)
             HStack(spacing: 3) {
                 ForEach(0..<4) { index in
-                    Capsule().fill(index == beat % 4 ? Ink.mint : Color.white.opacity(0.17)).frame(width: 9, height: 3)
+                    Capsule().fill(index + 1 == BeatGrid.beatNumber(beat) ? Ink.mint : Color.white.opacity(0.17)).frame(width: 9, height: 3)
                 }
             }.accessibilityHidden(true)
             Spacer()
@@ -88,17 +88,17 @@ struct PerformanceStage: View {
     }
 
     private var runway: some View {
-        let time = studio.currentTime, beat = 60 / studio.project.bpm
-        let playing = studio.visibleNotes, preview = studio.draftNotes
+        let time = studio.currentTime, grid = studio.project.grid
+        let lead = min(3.2, max(1.5, grid.beat * 5.5))
+        let playing = studio.notes(in: (time - 0.12)...(time + lead)), ghosts = studio.draftIDs
         let points = studio.activeTouches, selected = studio.selected
         let perspective = !flat && !reduceMotion
         return Canvas { context, size in
-            let stage = Runway(size: size, perspective: perspective, time: time, beat: beat)
+            let stage = Runway(size: size, perspective: perspective, time: time, grid: grid, lead: lead)
             stage.drawGrid(in: &context, touches: points)
-            for note in playing where stage.contains(note) {
-                stage.draw(note, in: &context, selected: note.id == selected)
+            for note in playing {
+                stage.draw(note, in: &context, selected: note.id == selected, ghost: ghosts.contains(note.id))
             }
-            for note in preview where stage.contains(note) { stage.draw(note, in: &context, ghost: true) }
             stage.drawContacts(in: &context, touches: points)
         }
         .accessibilityElement().accessibilityLabel("八轨试奏，按 A S D F J K L 和分号键，录制时短按或长按。")
@@ -148,15 +148,12 @@ private struct StageBackdrop: View, Equatable {
 private struct Runway {
     let size: CGSize
     let perspective: Bool
-    let time, beat: Double
+    let time: Double
+    let grid: BeatGrid
+    let lead: Double
 
-    private var lead: Double { min(3.2, max(1.5, beat * 5.5)) }
     private var rail: CGFloat { size.height - 33 }
     private var top: CGFloat { perspective ? size.height * 0.116 : 4 }
-
-    func contains(_ note: ChartNote) -> Bool {
-        note.start <= time + lead && note.start + note.duration >= time - 0.12
-    }
 
     private func depth(_ instant: Double) -> CGFloat {
         let fraction = min(1, max(0, 1 - (instant - time) / lead))
@@ -197,9 +194,10 @@ private struct Runway {
             context.fill(Path(roundedRect: keycap, cornerRadius: 4), with: .color(active ? Ink.mint : .white.opacity(0.075)))
             context.draw(Text(PerformanceKeys.labels[lane]).font(Ink.mono).foregroundStyle(active ? Ink.pad : Ink.muted), at: key)
         }
-        let first = Int(ceil(time / beat))
-        for index in first...Int(ceil((time + lead) / beat)) {
-            let distance = depth(Double(index) * beat)
+        for index in grid.index(at: time)...grid.index(at: time + lead) {
+            let instant = grid.time(index)
+            guard instant >= time else { continue }
+            let distance = depth(instant)
             var line = Path(); line.addLines([location(0, distance), location(1, distance)])
             context.stroke(line, with: .color(.white.opacity(index.isMultiple(of: 4) ? 0.24 : 0.087)), lineWidth: 1)
         }

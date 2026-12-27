@@ -20,19 +20,17 @@ struct NoteRoll: View {
             toolbar
             GeometryReader { proxy in
                 let page = drag?.page ?? page(for: proxy.size)
-                let preview = drag?.preview(subdivision: studio.subdivision) ?? pencilPreview(on: page)
-                let notes = studio.visibleNotes, draft = studio.draftNotes
-                Canvas { context, size in
-                    page.drawGrid(in: &context, size: size, subdivision: studio.subdivision,
-                                  duration: studio.duration, loop: studio.loopRange)
-                    for note in notes where page.contains(note) && note.id != preview?.id {
-                        page.draw(note, in: &context, selected: note.id == studio.selected && !studio.isDrafting)
+                let preview = drag?.preview(subdivision: studio.subdivision, loop: studio.loopRange) ?? pencilPreview(on: page)
+                let needle = drag?.seekTime ?? studio.currentTime
+                ZStack {
+                    RollLayer(studio: studio, revision: studio.chartRevision, page: page,
+                              subdivision: studio.subdivision, duration: studio.duration, loop: studio.loopRange,
+                              selected: studio.isDrafting ? nil : studio.selected,
+                              hidden: preview == nil ? nil : drag?.hit?.note.id).equatable()
+                    Canvas { context, size in
+                        if let preview { page.draw(preview, in: &context, selected: true) }
+                        page.drawNeedle(at: needle, in: &context, height: size.height)
                     }
-                    for note in draft where page.contains(note) {
-                        page.draw(note, in: &context, ghost: true)
-                    }
-                    if let preview { page.draw(preview, in: &context, selected: true) }
-                    page.drawNeedle(at: drag?.seekTime ?? studio.currentTime, in: &context, height: size.height)
                 }
                 .clipped()
                 .contentShape(Rectangle())
@@ -41,7 +39,7 @@ struct NoteRoll: View {
                     if case .active(let point) = phase, drawing && canDraw { hover = point }
                     else { hover = nil }
                 }
-                .allowsHitTesting(!studio.isRecording && (studio.hasAudio || !notes.isEmpty))
+                .allowsHitTesting(!studio.isRecording && (studio.hasAudio || count > 0))
                 .accessibilityElement()
                 .accessibilityLabel("音符轨道，\(count) 个音符")
                 .accessibilityValue(clockText(studio.currentTime, precise: true))
@@ -99,9 +97,9 @@ struct NoteRoll: View {
 
     private func page(for size: CGSize) -> RollGeometry {
         let plot = CGRect(x: 32, y: rulerHeight + 12, width: max(1, size.width - 48), height: max(1, size.height - rulerHeight - 26))
-        let end = bars == 0 ? studio.project.notes.reduce(0) { max($0, $1.start + $1.duration) } : 0
+        let end = bars == 0 ? studio.lastNoteEnd : 0
         return RollGeometry(plot: plot, bpm: studio.project.bpm, bars: bars, playhead: studio.currentTime,
-                            duration: studio.duration, lastNoteEnd: end)
+                            duration: studio.duration, lastNoteEnd: end, firstBeat: studio.project.firstBeatSeconds)
     }
 
     private func pencilPreview(on page: RollGeometry) -> ChartNote? {
@@ -112,18 +110,18 @@ struct NoteRoll: View {
             point = drag.value.location
         } else {
             guard let hover, hover.y >= rulerHeight, hover.x >= page.plot.minX - 6,
-                  hover.x <= page.column(studio.duration), page.hit(at: hover, notes: studio.project.notes) == nil else { return nil }
+                  hover.x <= page.column(studio.duration), studio.hit(at: hover, on: page) == nil else { return nil }
             point = hover
         }
         let note = ChartNote(kind: kind, start: page.time(at: point.x), duration: kind == .hold ? page.beat : 0,
                              x: page.position(at: point.y))
-        return fitToSong(quantize(note, bpm: studio.project.bpm, subdivision: studio.subdivision), duration: studio.duration)
+        return page.grid.drawing(note, subdivision: studio.subdivision, duration: studio.duration, loop: studio.loopRange)
     }
 
     private func start(_ value: DragGesture.Value, on page: RollGeometry) -> RollDrag {
         let point = value.startLocation
         let inPlot = point.y >= rulerHeight && point.x >= page.plot.minX - 6
-        let hit = inPlot && !studio.isDrafting ? page.hit(at: point, notes: studio.project.notes) : nil
+        let hit = inPlot && !studio.isDrafting ? studio.hit(at: point, on: page) : nil
         let write = hit == nil && inPlot && canDraw && drawing && point.x <= page.column(studio.duration)
         return RollDrag(page: page, hit: hit, drawing: write, value: value)
     }
@@ -141,16 +139,39 @@ struct NoteRoll: View {
                 if let time = edit.seekTime {
                     if !studio.isDrafting { studio.selected = nil }
                     studio.seek(time)
-                } else if let hit = edit.hit, !studio.isDrafting, studio.project.notes.contains(hit.note) {
+                } else if let hit = edit.hit, !studio.isDrafting, studio.note(id: hit.note.id) == hit.note {
                     studio.selected = hit.note.id
-                    if let note = edit.preview(subdivision: studio.subdivision) {
+                    if let note = edit.preview(subdivision: studio.subdivision, loop: studio.loopRange) {
                         studio.updateNote(note)
                         if !studio.isPlaying && !edit.page.contains(note) { studio.seek(note.start) }
                     } else { studio.seek(hit.note.start) }
                 } else if edit.drawing, canDraw {
-                    studio.addNote(at: edit.page.time(at: value.location.x), x: edit.page.position(at: value.location.y), kind: kind)
+                    studio.addNote(at: edit.page.time(at: value.location.x), x: edit.page.position(at: value.location.y),
+                                   kind: kind, on: edit.page)
                 }
             }
+    }
+}
+
+/// Keep the stationary grid and glyphs independent of the playhead and drag translation.
+/// Only read the chart when the page or its contents actually change.
+private struct RollLayer: View, Equatable {
+    let studio: Studio
+    let revision: UInt64
+    let page: RollGeometry
+    let subdivision: Int
+    let duration: Double
+    let loop: Range<Double>?
+    let selected, hidden: UUID?
+
+    var body: some View {
+        let notes = studio.notes(in: page.window), ghosts = studio.draftIDs
+        return Canvas { context, size in
+            page.drawGrid(in: &context, size: size, subdivision: subdivision, duration: duration, loop: loop)
+            for note in notes where note.id != hidden {
+                page.draw(note, in: &context, selected: note.id == selected, ghost: ghosts.contains(note.id))
+            }
+        }
     }
 }
 
@@ -162,9 +183,9 @@ private struct RollDrag {
 
     var seekTime: Double? { hit == nil && !drawing ? page.time(at: value.location.x) : nil }
 
-    func preview(subdivision: Int) -> ChartNote? {
+    func preview(subdivision: Int, loop: Range<Double>?) -> ChartNote? {
         guard let hit, hypot(value.translation.width, value.translation.height) >= 3 else { return nil }
-        return page.dragging(hit, by: value.translation, subdivision: subdivision)
+        return page.dragging(hit, by: value.translation, subdivision: subdivision, loop: loop)
     }
 }
 
@@ -214,21 +235,21 @@ private extension RollGeometry {
         let beatWidth = Double(plot.width) * beat / span
         let strideBeats = beatWidth >= 10 ? 1 : 4 * max(1, Int(ceil(12 / (4 * beatWidth))))
         let labelInterval = 4 * max(1, Int(ceil(54 / (beatWidth * 4 * Double(strideBeats))))) * strideBeats
-        let firstBeat = Int((origin / beat).rounded())
+        let firstBeat = Int(floor(Double(grid.index(at: origin)) / Double(strideBeats))) * strideBeats
+        let lastBeat = grid.index(at: window.upperBound)
         let divisions = subdivision > 1 && beatWidth / Double(subdivision) >= 9 ? subdivision : 1
-        for offset in stride(from: 0, through: Int(ceil(span / beat)), by: strideBeats) {
-            let index = firstBeat + offset
+        for index in stride(from: firstBeat, through: lastBeat, by: strideBeats) {
             let major = index.isMultiple(of: 4)
             for division in 0..<divisions {
-                let time = (Double(index) + Double(division) / Double(divisions)) * beat
+                let time = grid.time(index, division: division, of: divisions)
                 let column = column(time).rounded()
-                guard column <= plot.maxX else { continue }
+                guard column >= plot.minX, column <= plot.maxX else { continue }
                 let opacity = division > 0 ? 0.035 : (major ? 0.20 : 0.095)
                 let top = division > 0 ? rulerHeight : (major ? 0 : rulerHeight - 5)
                 context.fill(Path(CGRect(x: column, y: top, width: 1, height: size.height - top)), with: .color(.white.opacity(opacity)))
                 guard division == 0, column < plot.maxX - 28,
                       index.isMultiple(of: labelInterval) || beatWidth >= 54 else { continue }
-                let text = "\(index / 4 + 1).\(index % 4 + 1)"
+                let text = "\(BeatGrid.barNumber(index)).\(BeatGrid.beatNumber(index))"
                 context.draw(Text(text).font(Ink.mono).foregroundStyle(major ? Color.white.opacity(0.85) : Ink.muted),
                              at: CGPoint(x: column + 6, y: rulerHeight / 2), anchor: .leading)
             }

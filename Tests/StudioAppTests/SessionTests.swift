@@ -25,17 +25,26 @@ final class SessionTests: XCTestCase {
         studio.shape = .wave
         studio.density = .dense
         XCTAssertEqual(studio.project, original)
+        let preview = studio.visibleNotes + studio.draftNotes
+        XCTAssertEqual(studio.notes(in: 2...4), preview.filter { $0.start <= 4 && $0.start + $0.duration >= 2 })
+        XCTAssertEqual(Array(IteratorSequence(studio.playbackNotes(in: 2..<4))), studio.draftNotes)
+        XCTAssertEqual(studio.draftIDs, Set(studio.draftNotes.map(\.id)))
         XCTAssertFalse(studio.dirty)
         studio.discardPhrase()
         XCTAssertEqual(studio.visibleNotes, original.notes)
+        XCTAssertEqual(studio.notes(in: 0...studio.duration), original.notes)
+        XCTAssertTrue(studio.draftIDs.isEmpty)
         XCTAssertFalse(studio.canUndo)
         studio.previewPhrase()
         let expected = studio.visibleNotes + studio.draftNotes
         studio.applyPhrase()
         XCTAssertEqual(studio.project.notes, expected)
+        XCTAssertEqual(studio.notes(in: 0...studio.duration), expected)
+        XCTAssertTrue(studio.draftIDs.isEmpty)
         XCTAssertTrue(studio.dirty)
         studio.undo()
         XCTAssertEqual(studio.project, original)
+        XCTAssertEqual(studio.notes(in: 0...studio.duration), original.notes)
         XCTAssertFalse(studio.dirty)
         studio.redo()
         XCTAssertEqual(studio.project.notes, expected)
@@ -93,8 +102,10 @@ final class SessionTests: XCTestCase {
         try await Task.sleep(nanoseconds: 180_000_000)
         let t = ProcessInfo.processInfo.systemUptime
         let point = CGPoint(x: 0.3, y: 0.6)
-        studio.touchBegan(42, point, t); studio.touchBegan(43, point, t)
+        studio.touchBegan(43, point, t); studio.touchBegan(42, point, t + 0.02)
         studio.touchEnded(42, point, t + 0.05); studio.touchEnded(43, point, t + 0.4)
+        XCTAssertEqual(studio.notes(in: 0...2).map(\.kind), [.tap, .hold])
+        XCTAssertEqual(Array(IteratorSequence(studio.playbackNotes(in: 0..<2))).map(\.kind), [.hold, .tap])
         studio.touchBegan(80, point, t); studio.cancelTouches(); studio.touchEnded(80, point, t + 0.3)
         studio.stop()
         XCTAssertEqual(studio.project.notes.map(\.kind), [.tap, .hold])
@@ -109,6 +120,7 @@ final class SessionTests: XCTestCase {
         let reopened = Studio()
         reopened.openURL(doc)
         XCTAssertTrue(reopened.hasAudio); XCTAssertEqual(reopened.project, take)
+        XCTAssertEqual(reopened.notes(in: 0...2), take.notes)
         XCTAssertFalse(reopened.dirty)
         let loaded = try ProjectStore.read(from: doc)
         try PEZExporter.export(project: loaded.project, audioURL: XCTUnwrap(loaded.audioURL),

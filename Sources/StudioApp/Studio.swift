@@ -6,14 +6,27 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    @Published private(set) var project = ChartProject() {
-        didSet { if isPlaying && !isRecording { refreshMonitor() } }
+    // Publish a lightweight revision. Publishing the entire value forces a copy
+    // of the note array at every contact, even within a single undoable take.
+    private var chart = IndexedChart(ChartProject())
+    private var previewChart: IndexedChart?
+    private(set) var draftIDs: Set<UUID> = []
+    @Published private(set) var chartRevision: UInt64 = 0
+    private(set) var project: ChartProject {
+        get { chart.project }
+        set { chartChanged(notesChanged: chart.setProject(newValue)) }
     }
+    private func chartChanged(notesChanged: Bool = true) {
+        chartRevision &+= 1
+        if notesChanged && isPlaying && !isRecording { refreshMonitor() }
+    }
+
     @Published var selected: UUID?
     @Published private(set) var currentTime = 0.0
     @Published private(set) var duration = 0.0
     @Published private(set) var isPlaying = false
     @Published private(set) var isRecording = false
+    @Published private(set) var recordingLatency = 0.0 // Seconds, local to this session.
     @Published private(set) var audioName = ""
     @Published var subdivision = 4 {
         didSet { if isDrafting { previewPhrase() } }
@@ -30,7 +43,15 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var analysisError: String?
     @Published private(set) var loopRange: Range<Double>?
     @Published private(set) var draft: RhythmDraft? {
-        didSet { if isPlaying { refreshMonitor() } }
+        didSet {
+            draftIDs = Set(draftNotes.map(\.id))
+            previewChart = draft.map { draft in
+                var copy = project
+                copy.notes = draft.remaining + draft.notes
+                return IndexedChart(copy)
+            }
+            chartChanged()
+        }
     }
     @Published var monitorEnabled = true {
         didSet { if isPlaying { refreshMonitor() } }
@@ -48,6 +69,21 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     var isDrafting: Bool { draft != nil }
     var draftNotes: [ChartNote] { draft?.notes ?? [] }
     var visibleNotes: [ChartNote] { draft?.remaining ?? project.notes }
+    private var timeline: IndexedChart { previewChart ?? chart }
+    var lastNoteEnd: Double { timeline.lastEnd }
+    func notes(in window: ClosedRange<Double>) -> [ChartNote] { timeline.overlapping(window) }
+    func hit(at point: CGPoint, on page: RollGeometry) -> RollGeometry.Hit? {
+        page.hit(at: point, notes: chart.overlapping(page.hitWindow(at: point)))
+    }
+    func note(id: UUID) -> ChartNote? { chart.note(id: id) }
+    func playbackNotes(in range: Range<Double>) -> IndexedChart.Cursor { timeline.starting(in: range) }
+
+    func selectAdjacent(_ direction: Int) {
+        guard canEdit, let next = chart.adjacent(to: selected, direction: direction) else { return }
+        selected = next.id
+        seek(next.start)
+    }
+
     var canEdit: Bool { !isRecording && !isDrafting }
     private var analysisTask: Task<AudioAnalysis, Error>?
     private var demoTrack: DemoTrack?
@@ -85,24 +121,48 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         remember(project); project = next; updateFlags()
     }
 
-    func updateNote(_ note: ChartNote) {
-        updateMetadata { project in
-            if let i = project.notes.firstIndex(where: { $0.id == note.id }) { project.notes[i] = note }
-        }
+    func markFirstBeat() {
+        updateMetadata { $0.firstBeatSeconds = currentTime }
     }
 
-    func addNote(at time: Double, x: Double, kind: NoteKind = .tap) {
+    func setRecordingLatency(_ seconds: Double) {
+        guard canEdit else { return }
+        guard abs(seconds) <= ChartProject.maximumTime else { status = "录制延迟超出有效范围"; return }
+        recordingLatency = seconds
+    }
+
+    func updateNote(_ note: ChartNote) {
+        guard canEdit, let old = chart.note(id: note.id), old != note else { return }
+        // The rest of the project is already valid and this edit keeps its ID.
+        do { try note.validate() } catch { status = error.localizedDescription; return }
+        remember(project)
+        chart.replace(note)
+        chartChanged()
+        updateFlags()
+    }
+
+    func addNote(at time: Double, x: Double, kind: NoteKind = .tap, on page: RollGeometry? = nil) {
         guard canEdit, time.isFinite, x.isFinite else { return }
         let raw = ChartNote(kind: kind, start: max(0, time), duration: kind == .hold ? 60 / project.bpm : 0,
                             x: min(1, max(0, x)))
-        let note = fitToSong(quantize(raw, bpm: project.bpm, subdivision: subdivision), duration: duration)
-        updateMetadata { $0.notes.append(note) }
-        if project.notes.last?.id == note.id { selected = note.id }
+        let note = project.grid.drawing(raw, subdivision: subdivision, duration: duration, loop: loopRange)
+        do { try note.validate() } catch { status = error.localizedDescription; return }
+        remember(project)
+        chart.append(note)
+        chartChanged()
+        updateFlags(); selected = note.id
+        if let page, !isPlaying, !page.contains(note) { seek(note.start) }
     }
 
     func deleteSelected() {
         guard canEdit, let id = selected else { return }
-        updateMetadata { $0.notes.removeAll { $0.id == id } }; selected = nil
+        if chart.note(id: id) != nil {
+            remember(project)
+            chart.remove(id: id)
+            chartChanged()
+            updateFlags()
+        }
+        selected = nil
     }
 
     func undo() {
@@ -187,9 +247,12 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func applyPhrase() {
-        guard let draft, !isRecording else { return }
+        guard let draft, let previewChart, !isRecording else { return }
+        do { try previewChart.project.validate() } catch { status = error.localizedDescription; return }
+        remember(project)
+        chart = previewChart
         self.draft = nil
-        updateMetadata { $0.notes = draft.remaining + draft.notes }
+        updateFlags()
         selected = draft.notes.first?.id
         status = "已写入 \(draft.notes.count) 个音符，可按 ⌘Z 撤销"
     }
@@ -329,7 +392,7 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func setLoop(from first: Double, to last: Double) {
         guard canEdit, hasAudio, first.isFinite, last.isFinite else { return }
         let start = max(0, min(first, last)), end = min(duration, max(first, last))
-        guard end - start >= 0.2 else { status = "循环区域至少需要 0.2 秒"; return }
+        guard end - start >= 0.2 - songTimeTolerance else { status = "循环区域至少需要 0.2 秒"; return }
         loopRange = start..<end
         seek(start)
     }
@@ -337,9 +400,10 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func toggleLoop() {
         guard canEdit, hasAudio else { return }
         if loopRange != nil { loopRange = nil; refreshMonitor(); return }
-        let bar = 240 / project.bpm
-        let start = max(0, min(floor(currentTime / bar) * bar, duration - bar))
-        setLoop(from: start, to: start + 4 * bar)
+        let grid = project.grid
+        let index = grid.index(at: min(currentTime, max(0, duration - 0.2)))
+        let bar = (BeatGrid.barNumber(index) - 1) * 4
+        setLoop(from: max(0, grid.time(bar)), to: grid.time(bar + 16))
     }
 
     private func refreshMonitor(from start: Double? = nil) {
@@ -347,8 +411,10 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         do { try monitor.prepare() }
         catch { monitorEnabled = false; status = "音符提示音不可用"; return }
         let limit = loopRange?.upperBound ?? duration
-        monitor.reset(notes: visibleNotes, draft: draftNotes, range: min(start ?? currentTime, limit)..<limit)
-        monitor.schedule(now: player.deviceCurrentTime, songStart: songStart, deviceStart: deviceStart)
+        let now = player.deviceCurrentTime
+        let position = start ?? (songStart + max(0, now - deviceStart))
+        monitor.reset(notes: playbackNotes(in: min(position, limit)..<limit))
+        monitor.schedule(now: now, songStart: songStart, deviceStart: deviceStart)
     }
 
     private func play(record: Bool) {
@@ -379,7 +445,7 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard isPlaying, let player else { return }
         let device = player.deviceCurrentTime
         let time = songStart + max(0, device - deviceStart)
-        if let loopRange, time >= loopRange.upperBound {
+        if let loopRange, time >= loopRange.upperBound - songTimeTolerance {
             finishRegion(loopRange, player: player)
         } else if time >= duration { stop(atEnd: true) }
         else {
@@ -397,7 +463,11 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         timing = nil
         let deviceNow = player.deviceCurrentTime
         let overflow = max(0, songStart + (deviceNow - deviceStart) - range.upperBound)
-        let target = range.lowerBound + overflow.truncatingRemainder(dividingBy: range.upperBound - range.lowerBound)
+        let period = range.upperBound - range.lowerBound
+        let remainder = overflow.truncatingRemainder(dividingBy: period)
+        // Exact laps can round down to almost a full extra lap.
+        let atEdge = min(remainder, period - remainder) <= songTimeTolerance
+        let target = range.lowerBound + (atEdge ? 0 : remainder)
         player.currentTime = target
         if !player.isPlaying && !player.play() { stop(); status = "无法继续循环播放"; return }
         currentTime = target; songStart = target
@@ -444,23 +514,33 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func cancelTouch(_ id: Int) { recorder.cancel(id: id); activeTouches[id] = nil }
     func cancelTouches() { recorder.cancelAll(); activeTouches.removeAll() }
     private func songTime(_ uptime: Double) -> Double? {
-        guard isRecording, uptime >= uptimeStart else { return nil }
-        return min(loopRange?.upperBound ?? duration, songStart + (uptime - uptimeStart))
+        guard isRecording, uptime.isFinite, uptime >= uptimeStart else { return nil }
+        // Classify the raw gesture before clipping its compensated time to the take.
+        return min(ChartProject.maximumTime, songStart + (uptime - uptimeStart))
     }
+    func timingError(at time: Double, lane: Int) -> Double? {
+        guard time.isFinite else { return nil }
+        var cursor = playbackNotes(in: (time - 0.18).nextDown..<(time + 0.18).nextUp)
+        var best = 0.18, first = Int.max
+        while let offset = cursor.offset, let note = cursor.next() {
+            let error = time - note.start
+            guard abs(error) < 0.18, min(7, Int(note.x * 8)) == lane,
+                  loopRange?.contains(note.start) != false else { continue }
+            // Unlike pointer hits, equal timing errors prefer the first source note.
+            if abs(error) < abs(best) || (abs(error) == abs(best) && offset < first) {
+                best = error; first = offset
+            }
+        }
+        return first == Int.max ? nil : best
+    }
+
     func touchBegan(_ id: Int, _ point: CGPoint, _ uptime: Double) {
         guard (0...1).contains(point.x), (0...1).contains(point.y) else { return }
         activeTouches[id] = point
         if isPlaying && !isRecording && uptime >= uptimeStart {
             let time = songStart + (uptime - uptimeStart)
             let lane = min(7, Int(point.x * 8))
-            var closest = 0.18
-            for group in [visibleNotes, draftNotes] {
-                for note in group where abs(note.start - time) < abs(closest) && min(7, Int(note.x * 8)) == lane {
-                    if let loopRange, !loopRange.contains(note.start) { continue }
-                    closest = time - note.start
-                }
-            }
-            timing = abs(closest) < 0.18 ? (time, closest) : nil
+            timing = timingError(at: time, lane: lane).map { (time, $0) }
         }
         guard let t = songTime(uptime), t < (loopRange?.upperBound ?? duration) else { return }
         recorder.begin(id: id, x: point.x, y: point.y, time: t)
@@ -475,9 +555,12 @@ final class Studio: NSObject, ObservableObject, AVAudioPlayerDelegate {
         activeTouches[id] = nil
         guard let t = songTime(uptime),
               let note = recorder.end(id: id, x: point.x, y: point.y, time: t) else { return }
-        let range = loopRange ?? 0..<duration
-        project.notes.append(recordedNote(note, bpm: project.bpm, subdivision: subdivision, in: range))
-        selected = note.id; dirty = true
+        let range = songStart..<(loopRange?.upperBound ?? duration)
+        guard let recorded = project.grid.recording(note, latency: recordingLatency,
+                                                    subdivision: subdivision, in: range) else { return }
+        chart.append(recorded)
+        chartChanged()
+        selected = recorded.id; dirty = true
     }
 }
 

@@ -9,7 +9,8 @@ final class NoteMonitor {
     }
 
     private var voices: [NoteKind: [Voice]] = [:]
-    private var upcoming: ArraySlice<ChartNote> = []
+    // Cursors share the indexed snapshot. A waiting Tap never blocks another kind.
+    private var upcoming: [NoteKind: IndexedChart.Cursor] = [:]
 
     func prepare() throws {
         guard voices.isEmpty else { return }
@@ -25,7 +26,7 @@ final class NoteMonitor {
         voices = pool
     }
 
-    func reset(notes: [ChartNote] = [], draft: [ChartNote] = [], range: Range<Double> = 0..<0) {
+    func reset(notes: IndexedChart.Cursor? = nil) {
         for kind in NoteKind.allCases {
             for index in voices[kind]?.indices ?? 0..<0 {
                 guard let voice = voices[kind]?[index], voice.busyUntil > 0 else { continue }
@@ -33,21 +34,39 @@ final class NoteMonitor {
                 voices[kind]?[index].busyUntil = 0
             }
         }
-        upcoming = (notes + draft).filter { range.contains($0.start) }.sorted { $0.start < $1.start }[...]
+        upcoming.removeAll(keepingCapacity: true)
+        if let notes {
+            for kind in NoteKind.allCases { upcoming[kind] = notes }
+        }
     }
 
     func schedule(now: Double, songStart: Double, deviceStart: Double) {
-        while let note = upcoming.first {
-            let instant = deviceStart + (note.start - songStart)
-            guard instant <= now + 0.1 else { return }
-            upcoming.removeFirst()
-            guard instant >= now - 0.035,
-                  let index = voices[note.kind]?.firstIndex(where: { $0.busyUntil <= now }),
-                  let player = voices[note.kind]?[index].player else { continue }
-            player.pan = Float(note.x - 0.5)
-            player.currentTime = 0
-            let start = max(instant, player.deviceCurrentTime + 0.003)
-            if player.play(atTime: start) { voices[note.kind]?[index].busyUntil = start + player.duration }
+        guard !upcoming.isEmpty else { return }
+        for kind in NoteKind.allCases {
+            guard var cursor = upcoming[kind] else { continue }
+            let deviceEnd = deviceStart + (cursor.limit - songStart)
+            while let note = cursor.first {
+                let instant = deviceStart + (note.start - songStart)
+                // Check the horizon before filtering by kind, even for a single-kind chart.
+                guard instant <= now + 0.1 else { break }
+                guard note.kind == kind, instant >= now - 0.035 - songTimeTolerance else {
+                    _ = cursor.next()
+                    continue
+                }
+                let index = voices[kind]?.firstIndex { $0.busyUntil <= now + songTimeTolerance }
+                // Retry only if a voice can become free by this head's target time.
+                if index == nil, voices[kind]?.contains(where: { $0.busyUntil <= instant + songTimeTolerance }) == true {
+                    break
+                }
+                _ = cursor.next()
+                guard let index, let player = voices[kind]?[index].player else { continue }
+                let start = max(instant, player.deviceCurrentTime + 0.003)
+                guard start < deviceEnd else { continue }
+                player.pan = Float(note.x - 0.5)
+                player.currentTime = 0
+                if player.play(atTime: start) { voices[kind]?[index].busyUntil = start + player.duration }
+            }
+            upcoming[kind] = cursor.first == nil ? nil : cursor
         }
     }
 

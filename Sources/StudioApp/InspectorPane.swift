@@ -6,7 +6,7 @@ struct InspectorPane: View {
     let compact: Bool
     @State private var inspectingNote = false
 
-    private var note: ChartNote? { studio.project.notes.first { $0.id == studio.selected } }
+    private var note: ChartNote? { studio.selected.flatMap { studio.note(id: $0) } }
 
     var body: some View {
         ScrollView {
@@ -21,8 +21,8 @@ struct InspectorPane: View {
                         Spacer()
                         if inspectingNote {
                             HStack(spacing: 0) {
-                                ToolIcon("上一个音符", "chevron.left") { adjacent(-1) }
-                                ToolIcon("下一个音符", "chevron.right") { adjacent(1) }
+                                ToolIcon("上一个音符", "chevron.left") { studio.selectAdjacent(-1) }
+                                ToolIcon("下一个音符", "chevron.right") { studio.selectAdjacent(1) }
                                 ToolIcon("删除音符", "trash", action: studio.deleteSelected).disabled(note == nil)
                             }.disabled(studio.project.notes.isEmpty || !studio.canEdit)
                         }
@@ -64,6 +64,16 @@ struct InspectorPane: View {
                     }.labelsHidden().frame(maxWidth: .infinity).frame(height: 28)
                 }
             }
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
+                numberRow("首拍偏移", unit: "ms", value: studio.project.firstBeatSeconds * 1000) { value in
+                    studio.updateMetadata { $0.firstBeatSeconds = value / 1000 }
+                }.help("歌曲零点到第 1 小节第 1 拍的时间，可为负。已有音符不移动。")
+                numberRow("录制延迟", unit: "ms", value: studio.recordingLatency * 1000) { value in
+                    studio.setRecordingLatency(value / 1000)
+                }.help("仅本次会话的新录制生效。输入偏晚填正数，偏早填负数。")
+            }.disabled(!studio.canEdit)
+            Button("将播放头设为首拍", action: studio.markFirstBeat)
+                .buttonStyle(StudioButton()).disabled(!studio.canEdit)
             analysisInfo
             Divider()
             HStack {
@@ -208,18 +218,9 @@ struct InspectorPane: View {
     }
 
     private func amend(_ original: ChartNote, change: (inout ChartNote) -> Void) {
-        guard var current = studio.project.notes.first(where: { $0.id == original.id }) else { return }
+        guard var current = studio.note(id: original.id) else { return }
         change(&current)
         studio.updateNote(fitToSong(current, duration: studio.duration))
-    }
-
-    private func adjacent(_ offset: Int) {
-        let sorted = studio.project.notes.sorted { $0.start < $1.start }
-        guard !sorted.isEmpty else { return }
-        let position = sorted.firstIndex { $0.id == studio.selected }
-        let index = position.map { ($0 + offset + sorted.count) % sorted.count } ?? (offset > 0 ? 0 : sorted.count - 1)
-        studio.selected = sorted[index].id
-        studio.seek(sorted[index].start)
     }
 }
 
