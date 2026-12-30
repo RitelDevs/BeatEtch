@@ -50,6 +50,15 @@ enum StudioSmoke {
         try PEZExporter.export(project: chart, audioURL: contents.audioURL!, destination: out.appendingPathComponent("Pulse Study.pez"))
         print("PASS: audio clock, polyphonic take, cancel, undo/redo, portable save, reopen, resave, PEZ.")
         try await verifyWorkshop(replacement: contents.audioURL!)
+        let night = temp.appendingPathComponent("夜航.wav")
+        try StudioDemo.writeAudio(to: night)
+        let demo = StudioDemo.project
+        let package = out.appendingPathComponent("夜航.tbstudio")
+        try ProjectStore.write(demo, audioURL: night, audioName: night.lastPathComponent, to: package)
+        let saved = try ProjectStore.read(from: package)
+        precondition(saved.project == demo)
+        try PEZExporter.export(project: saved.project, audioURL: saved.audioURL!, destination: out.appendingPathComponent("夜航.pez"))
+        print("PASS: Night Flight project and PEZ, \(demo.notes.count) notes.")
     }
 
     static func verifyWorkshop(replacement: URL) async throws {
