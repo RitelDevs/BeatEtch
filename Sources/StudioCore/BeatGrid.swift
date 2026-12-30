@@ -2,6 +2,7 @@ import Foundation
 
 /// A phase on the song timeline. Stored notes always use absolute song seconds.
 public struct BeatGrid: Sendable, Equatable {
+    static let tolerance = songTimeTolerance
     static func aligned(_ time: Double, to range: Range<Double>) -> Double {
         if abs(time - range.lowerBound) < songTimeTolerance { return range.lowerBound }
         if abs(time - range.upperBound) < songTimeTolerance { return range.upperBound }
@@ -9,20 +10,32 @@ public struct BeatGrid: Sendable, Equatable {
     }
 
     public let beat: Double
-    public let firstBeat: Double
+    public let origin: Double
 
     public init(bpm: Double, firstBeat: Double = 0) {
         beat = 60 / (ChartProject.supportedTempo.contains(bpm) ? bpm : 120)
-        self.firstBeat = abs(firstBeat) <= ChartProject.maximumTime ? firstBeat : 0
+        origin = abs(firstBeat) <= ChartProject.maximumTime ? firstBeat : 0
     }
 
-    public func time(_ index: Int, division: Int = 0, of count: Int = 1) -> Double {
-        firstBeat + (Double(index) + Double(division) / Double(max(1, count))) * beat
+    public init(bpm: Double, firstBeatMS: Int) {
+        self.init(bpm: bpm, firstBeat: Double(firstBeatMS) / 1_000)
+    }
+
+    public func time(at beatIndex: Double) -> Double {
+        origin + beatIndex * beat
+    }
+
+    public func beatIndex(at time: Double) -> Double {
+        (time - origin) / beat
+    }
+
+    public func time(_ index: Int) -> Double {
+        time(at: Double(index))
     }
 
     public func index(at time: Double) -> Int {
         // Absorb cancellation around exact beat boundaries (e.g. 0.7 - 0.2).
-        Int(exactly: floor((time - firstBeat + songTimeTolerance) / beat)) ?? 0
+        Int(exactly: floor(beatIndex(at: time + songTimeTolerance))) ?? 0
     }
 
     public static func barNumber(_ index: Int) -> Int { Int(floor(Double(index) / 4)) + 1 }
@@ -32,16 +45,21 @@ public struct BeatGrid: Sendable, Equatable {
         guard subdivision > 0 else { return value }
         let step = beat / Double(subdivision)
         // Halfway ties go to the later line, including the pickup before beat 1.
-        let line = floor((value - firstBeat + songTimeTolerance) / step + 0.5)
+        let line = floor((value - origin + songTimeTolerance) / step + 0.5)
         // Convert to beats first. A triplet on a bar line must equal time(bar) exactly.
-        return firstBeat + (line / Double(subdivision)) * beat
+        return time(at: line / Double(subdivision))
+    }
+
+    func snapped(_ value: Double, subdivision: Int, in range: Range<Double>) -> Double {
+        guard subdivision > 0 else { return value }
+        return Self.aligned(snapped(value, subdivision: subdivision), to: range)
     }
 
     func firstLine(atOrAfter time: Double, subdivision: Int) -> Double {
         guard subdivision > 0 else { return time }
         let step = beat / Double(subdivision)
-        let line = ceil((time - firstBeat - songTimeTolerance) / step)
-        return firstBeat + (line / Double(subdivision)) * beat
+        let line = ceil((time - origin - songTimeTolerance) / step)
+        return self.time(at: line / Double(subdivision))
     }
 
     public func quantized(_ note: ChartNote, subdivision: Int) -> ChartNote {
@@ -49,12 +67,13 @@ public struct BeatGrid: Sendable, Equatable {
         guard subdivision > 0, (0...limit).contains(note.start), (0...limit).contains(note.duration) else { return note }
         let step = beat / Double(subdivision)
         var result = note
-        result.start = min(limit, max(0, snapped(note.start, subdivision: subdivision)))
+        let head = snapped(note.start, subdivision: subdivision)
+        result.start = min(limit, max(0, head))
         if note.kind == .hold {
             let tail = snapped(note.start + note.duration, subdivision: subdivision)
-            let end = min(limit, max(tail, result.start + step))
-            if result.start >= end { result.start = max(0, end - step) }
-            result.duration = end - result.start
+            let end = min(limit, tail > head ? tail : head + step)
+            if result.start >= end { result.start = max(0, min(end.nextDown, head - step)) }
+            result.duration = ChartNote.boundedDuration(from: result.start, to: end)
         }
         return result
     }
@@ -93,7 +112,7 @@ public struct BeatGrid: Sendable, Equatable {
             let tail = Self.aligned(max(head + step, snapped(end, subdivision: subdivision)), to: range)
             let clipped = min(hi, tail > result.start ? tail : end)
             guard clipped > result.start else { return nil }
-            result.duration = clipped - result.start
+            result.duration = ChartNote.boundedDuration(from: result.start, to: clipped)
         }
         return result
     }

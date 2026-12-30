@@ -15,7 +15,7 @@ struct PerformanceStage: View {
     var body: some View {
         ZStack {
             StageBackdrop().equatable()
-            if studio.hasAudio || !studio.project.notes.isEmpty {
+            if studio.hasAudio || studio.noteCount > 0 {
                 VStack(spacing: 0) {
                     stageBar
                     ZStack {
@@ -52,18 +52,12 @@ struct PerformanceStage: View {
     }
 
     private var stageBar: some View {
-        let beat = studio.project.grid.index(at: studio.currentTime)
-        return HStack(spacing: 10) {
+        HStack(spacing: 10) {
             Image(systemName: studio.isRecording ? "record.circle" : "pianokeys.inverse")
                 .foregroundStyle(studio.isRecording ? Ink.coral : Ink.mint)
             Text(studio.isRecording ? "录制中" : (studio.isDrafting ? "草稿试奏" : "演奏台"))
                 .font(.system(size: 13, weight: .semibold))
-            Text(String(format: "%03d.%d", BeatGrid.barNumber(beat), BeatGrid.beatNumber(beat))).font(Ink.mono).foregroundStyle(Ink.muted)
-            HStack(spacing: 3) {
-                ForEach(0..<4) { index in
-                    Capsule().fill(index + 1 == BeatGrid.beatNumber(beat) ? Ink.mint : Color.white.opacity(0.17)).frame(width: 9, height: 3)
-                }
-            }.accessibilityHidden(true)
+            BeatIndicator(index: studio.project.grid.index(at: studio.currentTime)).equatable()
             Spacer()
             if studio.isPlaying, let timing = studio.timing, abs(studio.currentTime - timing.time) < 0.65 {
                 let milliseconds = Int((timing.error * 1000).rounded())
@@ -88,20 +82,82 @@ struct PerformanceStage: View {
     }
 
     private var runway: some View {
-        let time = studio.currentTime, grid = studio.project.grid
-        let lead = min(3.2, max(1.5, grid.beat * 5.5))
-        let playing = studio.notes(in: (time - 0.12)...(time + lead)), ghosts = studio.draftIDs
-        let points = studio.activeTouches, selected = studio.selected
+        let points = studio.activeTouches
         let perspective = !flat && !reduceMotion
-        return Canvas { context, size in
-            let stage = Runway(size: size, perspective: perspective, time: time, grid: grid, lead: lead)
-            stage.drawGrid(in: &context, touches: points)
-            for note in playing {
-                stage.draw(note, in: &context, selected: note.id == selected, ghost: ghosts.contains(note.id))
+        let held = Set(points.values.map { min(7, Int($0.x * 8)) })
+        return ZStack {
+            RunwayLanes(perspective: perspective, held: held).equatable()
+            if let window = StageWindow(time: studio.currentTime, grid: studio.project.grid, loop: studio.loopRange) {
+                StageNotes(window: window, perspective: perspective, selected: studio.selected,
+                           notes: studio.notes(in: window.range), draftIDs: studio.draftIDs).equatable()
             }
-            stage.drawContacts(in: &context, touches: points)
+            if !points.isEmpty {
+                Canvas { context, size in
+                    Runway(size: size, perspective: perspective).drawContacts(in: &context, touches: points)
+                }
+            }
         }
         .accessibilityElement().accessibilityLabel("八轨试奏，按 A S D F J K L 和分号键，录制时短按或长按。")
+    }
+}
+
+private struct BeatIndicator: View, Equatable {
+    let index: Int
+
+    var body: some View {
+        let beat = BeatGrid.beatNumber(index)
+        Text(String(format: "%03d.%d", BeatGrid.barNumber(index), beat)).font(Ink.mono).foregroundStyle(Ink.muted)
+        HStack(spacing: 3) {
+            ForEach(0..<4) { position in
+                Capsule().fill(position + 1 == beat ? Ink.mint : Color.white.opacity(0.17)).frame(width: 9, height: 3)
+            }
+        }.accessibilityHidden(true)
+    }
+}
+
+private struct StageWindow: Equatable {
+    let time: Double
+    let grid: BeatGrid
+    let lead: Double
+    let range: ClosedRange<Double>
+
+    init?(time: Double, grid: BeatGrid, loop: Range<Double>?) {
+        self.time = time
+        self.grid = grid
+        lead = min(3.2, max(1.5, grid.beat * 5.5))
+        let lower = max(time - 0.12, loop?.lowerBound ?? 0)
+        let upper = min(time + lead, loop?.upperBound.nextDown ?? .infinity)
+        guard lower <= upper else { return nil }
+        range = lower...upper
+    }
+}
+
+private struct RunwayLanes: View, Equatable {
+    let perspective: Bool
+    let held: Set<Int>
+
+    var body: some View {
+        Canvas { context, size in
+            Runway(size: size, perspective: perspective).drawLanes(in: &context, held: held)
+        }
+    }
+}
+
+private struct StageNotes: View, Equatable {
+    let window: StageWindow
+    let perspective: Bool
+    let selected: UUID?
+    let notes: [ChartNote]
+    let draftIDs: Set<UUID>
+
+    var body: some View {
+        Canvas { context, size in
+            let stage = Runway(size: size, perspective: perspective)
+            stage.drawBeats(window, in: &context)
+            for note in notes {
+                stage.draw(note, window: window, in: &context, selected: note.id == selected, ghost: draftIDs.contains(note.id))
+            }
+        }
     }
 }
 
@@ -148,15 +204,12 @@ private struct StageBackdrop: View, Equatable {
 private struct Runway {
     let size: CGSize
     let perspective: Bool
-    let time: Double
-    let grid: BeatGrid
-    let lead: Double
 
     private var rail: CGFloat { size.height - 33 }
     private var top: CGFloat { perspective ? size.height * 0.116 : 4 }
 
-    private func depth(_ instant: Double) -> CGFloat {
-        let fraction = min(1, max(0, 1 - (instant - time) / lead))
+    private func depth(_ instant: Double, in window: StageWindow) -> CGFloat {
+        let fraction = min(1, max(0, 1 - (instant - window.time) / window.lead))
         return perspective ? fraction * (0.48 + 0.52 * fraction) : fraction
     }
 
@@ -172,9 +225,8 @@ private struct Runway {
         return band
     }
 
-    func drawGrid(in context: inout GraphicsContext, touches: [Int: CGPoint]) {
+    func drawLanes(in context: inout GraphicsContext, held: Set<Int>) {
         let start = location(0.5, 0), end = location(0.5, 1)
-        let held = Set(touches.values.map { min(7, Int($0.x * 8)) })
         context.fill(band(from: 0, to: 1, far: 0, near: 1), with: .linearGradient(
             Gradient(colors: [Ink.pad.opacity(0.25), Ink.pad.opacity(0.8)]), startPoint: start, endPoint: end))
         for lane in 0...8 {
@@ -194,30 +246,41 @@ private struct Runway {
             context.fill(Path(roundedRect: keycap, cornerRadius: 4), with: .color(active ? Ink.mint : .white.opacity(0.075)))
             context.draw(Text(PerformanceKeys.labels[lane]).font(Ink.mono).foregroundStyle(active ? Ink.pad : Ink.muted), at: key)
         }
-        for index in grid.index(at: time)...grid.index(at: time + lead) {
-            let instant = grid.time(index)
-            guard instant >= time else { continue }
-            let distance = depth(instant)
-            var line = Path(); line.addLines([location(0, distance), location(1, distance)])
-            context.stroke(line, with: .color(.white.opacity(index.isMultiple(of: 4) ? 0.24 : 0.087)), lineWidth: 1)
-        }
         let bar = CGRect(x: location(0, 1).x, y: rail - 1, width: size.width * 0.9, height: 2)
         context.fill(Path(bar), with: .color(.white.opacity(0.85)))
     }
 
-    func draw(_ note: ChartNote, in context: inout GraphicsContext, selected: Bool = false, ghost: Bool = false) {
-        let near = depth(note.start), position = CGFloat(note.x)
+    func drawBeats(_ window: StageWindow, in context: inout GraphicsContext) {
+        let first = Int(ceil(window.grid.beatIndex(at: max(window.time, window.range.lowerBound) - songTimeTolerance)))
+        let last = Int(floor(window.grid.beatIndex(at: window.range.upperBound)))
+        for index in stride(from: first, through: last, by: 1) {
+            let instant = window.grid.time(at: Double(index))
+            guard instant <= window.range.upperBound else { continue }
+            let distance = depth(instant, in: window)
+            var line = Path()
+            line.addLines([location(0, distance), location(1, distance)])
+            let tint = index == 0 ? NoteKind.drag.tint : .white.opacity(index.isMultiple(of: 4) ? 0.24 : 0.087)
+            context.stroke(line, with: .color(tint), lineWidth: index == 0 ? 1.5 : 1)
+        }
+    }
+
+    func draw(_ note: ChartNote, window: StageWindow, in context: inout GraphicsContext,
+              selected: Bool = false, ghost: Bool = false) {
+        let near = depth(note.start, in: window), position = CGFloat(note.x)
         let center = location(position, near)
-        let width = min(82, location(0.59, near).x - location(0.5, near).x)
-        let height = 5 + 5 * near
         let tint = note.kind.tint
         if note.kind == .hold {
-            let far = depth(note.start + note.duration)
-            let path = band(from: position - 0.036, to: position + 0.036, far: far, near: near)
-            context.fill(path, with: .linearGradient(Gradient(colors: [tint.opacity(0.12), tint.opacity(ghost ? 0.2 : 0.62)]),
-                                                     startPoint: location(position, far), endPoint: center))
-            context.stroke(path, with: .color(tint.opacity(0.9)), lineWidth: 1.2)
+            let far = depth(min(note.start + note.duration, window.range.upperBound), in: window)
+            if far < near {
+                let path = band(from: position - 0.036, to: position + 0.036, far: far, near: near)
+                context.fill(path, with: .linearGradient(Gradient(colors: [tint.opacity(0.12), tint.opacity(ghost ? 0.2 : 0.62)]),
+                                                         startPoint: location(position, far), endPoint: center))
+                context.stroke(path, with: .color(selected ? .white : tint.opacity(0.9)), lineWidth: 1.2)
+            }
+            guard note.start >= window.range.lowerBound else { return }
         }
+        let width = min(82, location(0.59, near).x - location(0.5, near).x)
+        let height = 5 + 5 * near
         let rect = CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height)
         var mark = Path(roundedRect: rect, cornerRadius: 2.5)
         if note.kind == .drag {
@@ -232,7 +295,7 @@ private struct Runway {
                             CGPoint(x: center.x + width * 0.3, y: rect.minY - 3)])
             context.stroke(arrow, with: .color(tint), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
         }
-        let struck = note.start <= time
+        let struck = note.start <= window.time
         context.fill(mark, with: .color(struck ? .white : tint.opacity(ghost ? 0.24 : 0.95)))
         context.stroke(mark, with: .color(ghost || struck ? tint : .white.opacity(0.52)), lineWidth: ghost || struck ? 1.6 : 0.7)
         if selected {

@@ -13,7 +13,7 @@ struct NoteRoll: View {
     @GestureState private var drag: RollDrag?
 
     private var canDraw: Bool { studio.hasAudio && studio.canEdit }
-    private var count: Int { studio.isDrafting ? studio.visibleNotes.count + studio.draftNotes.count : studio.project.notes.count }
+    private var count: Int { studio.noteCount }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -21,14 +21,15 @@ struct NoteRoll: View {
             GeometryReader { proxy in
                 let page = drag?.page ?? page(for: proxy.size)
                 let preview = drag?.preview(subdivision: studio.subdivision, loop: studio.loopRange) ?? pencilPreview(on: page)
+                let selected = studio.isDrafting ? nil : studio.selected.flatMap(studio.note(id:))
                 let needle = drag?.seekTime ?? studio.currentTime
                 ZStack {
-                    RollLayer(studio: studio, revision: studio.chartRevision, page: page,
-                              subdivision: studio.subdivision, duration: studio.duration, loop: studio.loopRange,
-                              selected: studio.isDrafting ? nil : studio.selected,
+                    RollLayer(studio: studio, revision: studio.notesRevision, page: page, subdivision: studio.subdivision,
+                              duration: studio.duration, loop: studio.loopRange, drafting: studio.isDrafting,
                               hidden: preview == nil ? nil : drag?.hit?.note.id).equatable()
                     Canvas { context, size in
-                        if let preview { page.draw(preview, in: &context, selected: true) }
+                        if let selected, selected.id != preview?.id { page.draw(selected, in: context, selected: true) }
+                        if let preview { page.draw(preview, in: context, selected: true) }
                         page.drawNeedle(at: needle, in: &context, height: size.height)
                     }
                 }
@@ -97,9 +98,9 @@ struct NoteRoll: View {
 
     private func page(for size: CGSize) -> RollGeometry {
         let plot = CGRect(x: 32, y: rulerHeight + 12, width: max(1, size.width - 48), height: max(1, size.height - rulerHeight - 26))
-        let end = bars == 0 ? studio.lastNoteEnd : 0
         return RollGeometry(plot: plot, bpm: studio.project.bpm, bars: bars, playhead: studio.currentTime,
-                            duration: studio.duration, lastNoteEnd: end, firstBeat: studio.project.firstBeatSeconds)
+                            duration: studio.duration, lastNoteEnd: bars == 0 ? studio.lastNoteEnd : 0,
+                            firstBeat: studio.project.firstBeatSeconds)
     }
 
     private func pencilPreview(on page: RollGeometry) -> ChartNote? {
@@ -110,7 +111,8 @@ struct NoteRoll: View {
             point = drag.value.location
         } else {
             guard let hover, hover.y >= rulerHeight, hover.x >= page.plot.minX - 6,
-                  hover.x <= page.column(studio.duration), studio.hit(at: hover, on: page) == nil else { return nil }
+                  hover.x <= min(page.plot.maxX, page.column(studio.duration)),
+                  studio.hit(at: hover, on: page) == nil else { return nil }
             point = hover
         }
         let note = ChartNote(kind: kind, start: page.time(at: point.x), duration: kind == .hold ? page.beat : 0,
@@ -122,7 +124,7 @@ struct NoteRoll: View {
         let point = value.startLocation
         let inPlot = point.y >= rulerHeight && point.x >= page.plot.minX - 6
         let hit = inPlot && !studio.isDrafting ? studio.hit(at: point, on: page) : nil
-        let write = hit == nil && inPlot && canDraw && drawing && point.x <= page.column(studio.duration)
+        let write = hit == nil && inPlot && canDraw && drawing && point.x <= min(page.plot.maxX, page.column(studio.duration))
         return RollDrag(page: page, hit: hit, drawing: write, value: value)
     }
 
@@ -144,7 +146,11 @@ struct NoteRoll: View {
                     if let note = edit.preview(subdivision: studio.subdivision, loop: studio.loopRange) {
                         studio.updateNote(note)
                         if !studio.isPlaying && !edit.page.contains(note) { studio.seek(note.start) }
-                    } else { studio.seek(hit.note.start) }
+                    } else {
+                        let start = hit.note.start
+                        let location = edit.page.time(at: value.location.x)
+                        studio.seek(start < edit.page.origin ? location : start)
+                    }
                 } else if edit.drawing, canDraw {
                     studio.addNote(at: edit.page.time(at: value.location.x), x: edit.page.position(at: value.location.y),
                                    kind: kind, on: edit.page)
@@ -153,8 +159,6 @@ struct NoteRoll: View {
     }
 }
 
-/// Keep the stationary grid and glyphs independent of the playhead and drag translation.
-/// Only read the chart when the page or its contents actually change.
 private struct RollLayer: View, Equatable {
     let studio: Studio
     let revision: UInt64
@@ -162,14 +166,19 @@ private struct RollLayer: View, Equatable {
     let subdivision: Int
     let duration: Double
     let loop: Range<Double>?
-    let selected, hidden: UUID?
+    let drafting: Bool
+    let hidden: UUID?
 
     var body: some View {
-        let notes = studio.notes(in: page.window), ghosts = studio.draftIDs
+        let notes = studio.notes(in: page.window)
+        let drafts = studio.draftIDs
         return Canvas { context, size in
             page.drawGrid(in: &context, size: size, subdivision: subdivision, duration: duration, loop: loop)
-            for note in notes where note.id != hidden {
-                page.draw(note, in: &context, selected: note.id == selected, ghost: ghosts.contains(note.id))
+            if drafting {
+                page.drawNotes(notes.filter { !drafts.contains($0.id) }, in: &context)
+                page.drawNotes(notes.filter { drafts.contains($0.id) }, in: &context, ghost: true)
+            } else {
+                page.drawNotes(notes, in: &context, hidden: hidden)
             }
         }
     }
@@ -232,27 +241,14 @@ private extension RollGeometry {
                 context.draw(Text(label).font(Ink.mono).foregroundStyle(Ink.muted), at: CGPoint(x: 16, y: height))
             }
         }
-        let beatWidth = Double(plot.width) * beat / span
-        let strideBeats = beatWidth >= 10 ? 1 : 4 * max(1, Int(ceil(12 / (4 * beatWidth))))
-        let labelInterval = 4 * max(1, Int(ceil(54 / (beatWidth * 4 * Double(strideBeats))))) * strideBeats
-        let firstBeat = Int(floor(Double(grid.index(at: origin)) / Double(strideBeats))) * strideBeats
-        let lastBeat = grid.index(at: window.upperBound)
-        let divisions = subdivision > 1 && beatWidth / Double(subdivision) >= 9 ? subdivision : 1
-        for index in stride(from: firstBeat, through: lastBeat, by: strideBeats) {
-            let major = index.isMultiple(of: 4)
-            for division in 0..<divisions {
-                let time = grid.time(index, division: division, of: divisions)
-                let column = column(time).rounded()
-                guard column >= plot.minX, column <= plot.maxX else { continue }
-                let opacity = division > 0 ? 0.035 : (major ? 0.20 : 0.095)
-                let top = division > 0 ? rulerHeight : (major ? 0 : rulerHeight - 5)
-                context.fill(Path(CGRect(x: column, y: top, width: 1, height: size.height - top)), with: .color(.white.opacity(opacity)))
-                guard division == 0, column < plot.maxX - 28,
-                      index.isMultiple(of: labelInterval) || beatWidth >= 54 else { continue }
-                let text = "\(BeatGrid.barNumber(index)).\(BeatGrid.beatNumber(index))"
-                context.draw(Text(text).font(Ink.mono).foregroundStyle(major ? Color.white.opacity(0.85) : Ink.muted),
-                             at: CGPoint(x: column + 6, y: rulerHeight / 2), anchor: .leading)
-            }
+        for line in gridLines(subdivision: subdivision) {
+            let column = column(line.time).rounded()
+            let opacity = line.isSubdivision ? 0.035 : (line.isMajor ? 0.20 : 0.095)
+            let top = line.isSubdivision ? rulerHeight : (line.isMajor ? 0 : rulerHeight - 5)
+            context.fill(Path(CGRect(x: column, y: top, width: 1, height: size.height - top)), with: .color(.white.opacity(opacity)))
+            guard let text = line.label, column < plot.maxX - 6 - CGFloat(text.count) * 7 else { continue }
+            context.draw(Text(text).font(Ink.mono).foregroundStyle(line.isMajor ? Color.white.opacity(0.85) : Ink.muted),
+                         at: CGPoint(x: column + 6, y: rulerHeight / 2), anchor: .leading)
         }
         if duration > 0, column(duration) < plot.maxX {
             let edge = max(plot.minX, column(duration))
@@ -260,10 +256,50 @@ private extension RollGeometry {
         }
     }
 
-    func draw(_ note: ChartNote, in context: inout GraphicsContext, selected: Bool = false, ghost: Bool = false) {
-        let start = max(plot.minX, column(note.start)), end = min(plot.maxX, column(note.start + note.duration))
+    func drawNotes(_ notes: [ChartNote], in context: inout GraphicsContext, hidden: UUID? = nil, ghost: Bool = false) {
+        guard notes.count > max(512, Int(plot.width) * 2) else {
+            for note in notes where note.id != hidden { draw(note, in: context, ghost: ghost) }
+            return
+        }
+        var marks: [NoteKind: [CGRect]] = [:]
+        var bodies: [CGRect] = []
+        for note in notes where note.id != hidden {
+            guard let segment = segment(of: note) else { continue }
+            let center = row(note.x).rounded()
+            if let head = segment.head {
+                marks[note.kind, default: []].append(CGRect(x: head.rounded() - 1, y: center - 3, width: 2, height: 6))
+            }
+            if note.kind == .hold {
+                let start = segment.head ?? plot.minX, end = segment.tail ?? plot.maxX
+                bodies.append(CGRect(x: start, y: center - 1, width: end - start, height: 2))
+                if let tail = segment.tail {
+                    marks[.hold, default: []].append(CGRect(x: tail.rounded() - 1, y: center - 3, width: 2, height: 6))
+                }
+            }
+        }
+        context.withCGContext { canvas in
+            canvas.setAlpha(ghost ? 0.45 : 1)
+            canvas.setFillColor(NSColor(NoteKind.hold.tint).withAlphaComponent(0.5).cgColor)
+            canvas.fill(bodies)
+            for kind in NoteKind.allCases {
+                guard let rects = marks[kind] else { continue }
+                canvas.setFillColor(NSColor(kind.tint).cgColor)
+                canvas.fill(rects)
+            }
+        }
+    }
+
+    func draw(_ note: ChartNote, in layer: GraphicsContext, selected: Bool = false, ghost: Bool = false) {
+        guard let segment = segment(of: note) else { return }
+        var context = layer
+        let start = segment.head ?? plot.minX - 8, end = segment.tail ?? plot.maxX + 8
+        if segment.head == nil || segment.tail == nil {
+            let left = segment.head == nil ? plot.minX : plot.minX - 10
+            let right = segment.tail == nil ? plot.maxX : plot.maxX + 10
+            context.clip(to: Path(CGRect(x: left, y: plot.minY - 10, width: right - left, height: plot.height + 20)))
+        }
         let center = row(note.x), hold = note.kind == .hold
-        let width: CGFloat = hold ? max(8, end - start + 6) : (note.kind == .flick ? 13 : 11)
+        let width: CGFloat = hold ? end - start + 6 : (note.kind == .flick ? 13 : 11)
         let height: CGFloat = note.kind == .tap || hold ? 8 : 11
         let rect = CGRect(x: start - (hold ? 3 : width / 2), y: center - height / 2, width: width, height: height)
         let path = NoteGlyph(kind: note.kind).path(in: rect)
@@ -273,7 +309,7 @@ private extension RollGeometry {
             context.stroke(path, with: .color(tint), style: StrokeStyle(lineWidth: 1.2, dash: hold && ghost ? [4, 3] : []))
         }
         if hold && !ghost {
-            for edge in [column(note.start), column(note.start + note.duration)] where edge >= plot.minX && edge <= plot.maxX {
+            for case let edge? in [segment.head, segment.tail] {
                 let handle = CGRect(x: edge - 2.5, y: center - 5, width: 5, height: 10)
                 context.fill(Path(roundedRect: handle, cornerRadius: 2), with: .color(tint))
             }

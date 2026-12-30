@@ -42,8 +42,17 @@ public enum PEZExporter {
     }
 
     private static func makeChart(_ project: ChartProject, music: String) -> [String: Any] {
-        let resolution = 1920
-        let ticks: (Double) -> Int = { Int(($0 * project.bpm / 60 * Double(resolution)).rounded()) }
+        let ordered = project.notes.sorted { $0.start < $1.start }
+        let earliest = ordered.first?.start ?? 0
+        let grid = project.grid
+        let pickupBars = max(0, ceil(-grid.beatIndex(at: earliest + songTimeTolerance) / 4))
+        let firstBar = grid.time(at: -4 * pickupBars)
+        let offset = min(Int((firstBar * 1_000).rounded()), Int(floor((earliest + songTimeTolerance) * 1_000)))
+        let exportGrid = BeatGrid(bpm: project.bpm, firstBeatMS: offset)
+        let resolution = 1920 * max(1, Int(ceil(grid.beat)))
+        func ticks(_ seconds: Double) -> Int {
+            max(0, Int((exportGrid.beatIndex(at: seconds) * Double(resolution)).rounded()))
+        }
         let beat: (Int) -> [Int] = { t in
             let r = t % resolution
             if r == 0 { return [t / resolution, 0, 1] }
@@ -52,15 +61,15 @@ public enum PEZExporter {
             return [t / resolution, r/a, resolution/a]
         }
         let type: [NoteKind: Int] = [.tap: 1, .hold: 2, .flick: 3, .drag: 4]
-        let notes: [[String: Any]] = project.notes.sorted {
-            $0.start != $1.start ? $0.start < $1.start : $0.id.uuidString < $1.id.uuidString
-        }.map { n in
-            let start = ticks(n.start), end = n.kind == .hold ? max(start + 1, ticks(n.start + n.duration)) : start
-            return ["type": type[n.kind]!, "above": 1, "startTime": beat(start), "endTime": beat(end),
-                    "positionX": (n.x - 0.5) * 1350, "yOffset": 0, "size": 1, "speed": 1,
+        var last = 0
+        let notes: [[String: Any]] = ordered.map { note in
+            let start = ticks(note.start)
+            let end = note.kind == .hold ? max(start + 1, ticks(note.start + note.duration)) : start
+            last = max(last, end)
+            return ["type": type[note.kind]!, "above": 1, "startTime": beat(start), "endTime": beat(end),
+                    "positionX": (note.x - 0.5) * 1350, "yOffset": 0, "size": 1, "speed": 1,
                     "alpha": 255, "isFake": 0, "visibleTime": 999999]
         }
-        let last = project.notes.map { ticks($0.start + $0.duration) }.max() ?? 0
         func event(_ value: Int) -> [[String: Any]] {
             [["startTime": [0,0,1], "endTime": beat(last + 4 * resolution), "start": value,
               "end": value, "easingType": 1, "easingLeft": 0, "easingRight": 1,
@@ -71,7 +80,7 @@ public enum PEZExporter {
         let judge: [String: Any] = ["Name":"Main", "Texture":"line.png", "Group":0, "bpmfactor":1,
                                     "father":-1, "isCover":1, "zOrder":0, "numOfNotes":notes.count,
                                     "eventLayers":[layer], "notes":notes]
-        let meta: [String: Any] = ["RPEVersion":150, "offset":0, "name":project.title, "song":music,
+        let meta: [String: Any] = ["RPEVersion":150, "offset":offset, "name":project.title, "song":music,
                                    "background":"cover.png", "composer":project.composer, "charter":project.charter,
                                    "level":project.difficulty, "illustrator":StudioBrand.displayName]
         return ["META":meta, "BPMList":[["bpm":project.bpm, "startTime":[0,0,1]]],

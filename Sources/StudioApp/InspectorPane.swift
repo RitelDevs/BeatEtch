@@ -6,9 +6,8 @@ struct InspectorPane: View {
     let compact: Bool
     @State private var inspectingNote = false
 
-    private var note: ChartNote? { studio.selected.flatMap { studio.note(id: $0) } }
-
     var body: some View {
+        let note = inspectingNote ? studio.selected.flatMap(studio.note(id:)) : nil
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 rhythmTools
@@ -24,10 +23,10 @@ struct InspectorPane: View {
                                 ToolIcon("上一个音符", "chevron.left") { studio.selectAdjacent(-1) }
                                 ToolIcon("下一个音符", "chevron.right") { studio.selectAdjacent(1) }
                                 ToolIcon("删除音符", "trash", action: studio.deleteSelected).disabled(note == nil)
-                            }.disabled(studio.project.notes.isEmpty || !studio.canEdit)
+                            }.disabled(studio.noteCount == 0 || !studio.canEdit)
                         }
                     }.frame(height: 27)
-                    if inspectingNote { noteFields } else { metadata }
+                    if inspectingNote { noteFields(note) } else { metadata }
                 }.padding(.horizontal, 16).padding(.vertical, compact ? 10 : 16)
             }
             .font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading)
@@ -64,17 +63,8 @@ struct InspectorPane: View {
                     }.labelsHidden().frame(maxWidth: .infinity).frame(height: 28)
                 }
             }
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
-                numberRow("首拍偏移", unit: "ms", value: studio.project.firstBeatSeconds * 1000) { value in
-                    studio.updateMetadata { $0.firstBeatSeconds = value / 1000 }
-                }.help("歌曲零点到第 1 小节第 1 拍的时间，可为负。已有音符不移动。")
-                numberRow("录制延迟", unit: "ms", value: studio.recordingLatency * 1000) { value in
-                    studio.setRecordingLatency(value / 1000)
-                }.help("仅本次会话的新录制生效。输入偏晚填正数，偏早填负数。")
-            }.disabled(!studio.canEdit)
-            Button("将播放头设为首拍", action: studio.markFirstBeat)
-                .buttonStyle(StudioButton()).disabled(!studio.canEdit)
             analysisInfo
+            CalibrationPane(studio: studio, compact: compact)
             Divider()
             HStack {
                 Text("走位").foregroundStyle(Ink.muted)
@@ -164,7 +154,7 @@ struct InspectorPane: View {
         }.disabled(!studio.canEdit)
     }
 
-    @ViewBuilder private var noteFields: some View {
+    @ViewBuilder private func noteFields(_ note: ChartNote?) -> some View {
         if let note {
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                 GridRow {
@@ -221,6 +211,92 @@ struct InspectorPane: View {
         guard var current = studio.note(id: original.id) else { return }
         change(&current)
         studio.updateNote(fitToSong(current, duration: studio.duration))
+    }
+
+}
+
+private struct CalibrationPane: View {
+    @ObservedObject var studio: Studio
+    let compact: Bool
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 4 : 8) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold)).frame(width: 10).foregroundStyle(Ink.mint)
+                    Text("校准").font(.system(size: 12, weight: .medium))
+                    Spacer(minLength: 0)
+                    Text("首拍 \(signed(studio.project.firstBeatMS)) ms")
+                    Text("延迟 \(signed(studio.deviceLatencyMS)) ms")
+                }
+                .font(.system(size: 11)).monospacedDigit().lineLimit(1)
+                .frame(height: 22).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(expanded ? "收起校准" : "展开校准")
+            .accessibilityValue("首拍偏移 \(studio.project.firstBeatMS) 毫秒，设备延迟 \(studio.deviceLatencyMS) 毫秒")
+
+            if expanded {
+                VStack(alignment: .leading, spacing: compact ? 5 : 7) {
+                    milliseconds("首拍偏移", value: studio.project.firstBeatMS,
+                                 range: ChartProject.supportedFirstBeatMS, set: studio.setFirstBeatMS)
+                    Text("首拍晚于歌曲起点填正数，早于起点填负数。")
+                    Button {
+                        studio.setFirstBeatMS(Int((studio.currentTime * 1_000).rounded()))
+                    } label: {
+                        Label("用播放头设首拍", systemImage: "playhead").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(StudioButton(height: 27))
+                    .disabled(!studio.hasAudio && studio.noteCount == 0)
+                    Divider()
+                    milliseconds("设备延迟", value: studio.deviceLatencyMS,
+                                 range: -500...500, set: studio.setDeviceLatencyMS)
+                    Text("按键偏晚填正数，偏早填负数（±500 ms）。")
+                    Text("跟同轨音符按至少 4 次，取中位数。")
+                    samples
+                }
+                .font(.system(size: 11)).foregroundStyle(Ink.muted)
+                .fixedSize(horizontal: false, vertical: true).disabled(!studio.canEdit)
+            }
+        }
+    }
+
+    private func milliseconds(_ name: String, value: Int, range: ClosedRange<Int>, set: @escaping (Int) -> Void) -> some View {
+        HStack(spacing: 6) {
+            Text(name).font(.system(size: 12))
+            CommitField(String(value), label: "\(name)（毫秒）") { text in
+                guard let number = Int(text), range.contains(number) else {
+                    studio.status = "\(name)请输入 \(range.lowerBound) 到 \(range.upperBound) 之间的整数毫秒"
+                    return
+                }
+                set(number)
+            }.font(Ink.mono).foregroundStyle(.primary)
+            Text("ms")
+            ToolIcon("重置\(name)", "arrow.counterclockwise") { set(0) }.disabled(value == 0)
+        }
+    }
+
+    private var samples: some View {
+        let count = studio.latencySamples.count
+        let suggestion = studio.suggestedLatencyMS
+        return HStack(spacing: 6) {
+            Text(count < 4 ? "采样 \(count)/4" : "采样 \(count) 次").monospacedDigit()
+            Button("清空", action: studio.clearLatencySamples)
+                .buttonStyle(.plain).disabled(count == 0).accessibilityLabel("清空延迟采样")
+            Spacer(minLength: 0)
+            Button(suggestion.map { "应用 \(signed($0)) ms" } ?? "应用建议") {
+                if let suggestion { studio.setDeviceLatencyMS(suggestion) }
+            }
+            .buttonStyle(StudioButton(accent: Ink.mint, height: 27))
+            .disabled(suggestion == nil || suggestion == studio.deviceLatencyMS)
+            .help("仅本次会话有效。换设备后请清空采样，重新测量。")
+        }
+    }
+
+    private func signed(_ value: Int) -> String {
+        value > 0 ? "+\(value)" : String(value)
     }
 }
 

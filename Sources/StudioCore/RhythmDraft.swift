@@ -10,9 +10,13 @@ public func fitToSong(_ note: ChartNote, duration: Double) -> ChartNote {
     return result
 }
 
-public func recordedNote(_ note: ChartNote, bpm: Double, subdivision: Int, in range: Range<Double>) -> ChartNote {
-    guard ChartProject.supportedTempo.contains(bpm) else { return note }
-    return BeatGrid(bpm: bpm).recording(note, latency: 0, subdivision: subdivision, in: range) ?? note
+public func recordedNote(_ note: ChartNote, bpm: Double, subdivision: Int, firstBeatMS: Int = 0,
+                         in range: Range<Double>) -> ChartNote {
+    let bounds = range.clamped(to: 0..<ChartProject.maximumTime)
+    guard bounds.contains(note.start), ChartProject.supportedTempo.contains(bpm),
+          ChartProject.supportedFirstBeatMS.contains(firstBeatMS) else { return note }
+    return BeatGrid(bpm: bpm, firstBeatMS: firstBeatMS)
+        .recording(note, latency: 0, subdivision: subdivision, in: bounds) ?? note
 }
 
 public enum PhraseShape: CaseIterable, Sendable {
@@ -49,10 +53,11 @@ public struct RhythmDraft: Sendable {
         self.range = range
         let grid = project.grid, beat = grid.beat
         let spacing = max(0.085, beat * density.spacing)
+        let limit = min(range.upperBound, ChartProject.maximumTime)
         var hits: [AudioAnalysis.Onset] = []
         for onset in onsets where range.contains(onset.time) && onset.strength > 0 {
-            let time = subdivision > 0 ? BeatGrid.aligned(grid.snapped(onset.time, subdivision: subdivision), to: range) : onset.time
-            guard range.contains(time), (0..<ChartProject.maximumTime).contains(time) else { continue }
+            let time = grid.snapped(onset.time, subdivision: subdivision, in: range)
+            guard time >= 0, time >= range.lowerBound, time < limit else { continue }
             if let previous = hits.last, time - previous.time < spacing {
                 guard onset.strength > previous.strength else { continue }
                 hits.removeLast()
@@ -63,12 +68,13 @@ public struct RhythmDraft: Sendable {
         var phrase: [ChartNote] = []
         for (index, hit) in hits.enumerated() {
             let lane = lanes[index % lanes.count]
-            let gap = (index + 1 < hits.count ? hits[index + 1].time : range.upperBound) - hit.time
+            let next = index + 1 < hits.count ? hits[index + 1].time : limit
+            let gap = ChartNote.boundedDuration(from: hit.time, to: next)
             let kind: NoteKind
             let length: Double
             if gap >= beat * 1.45, hit.strength >= 0.22 {
                 kind = .hold
-                length = min(2, (gap / beat).rounded(.down)) * beat
+                length = min(gap, gap + BeatGrid.tolerance >= 2 * beat ? 2 * beat : beat)
             } else {
                 let accent = hit.strength >= 0.6 && index % 4 == 3
                 let run = shape == .wave && gap <= 0.55 * beat && index % 4 != 0

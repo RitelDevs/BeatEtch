@@ -7,10 +7,12 @@ struct IndexedChart {
     private struct Block {
         var offsets: [Int]
         var end: Double
+        var subtreeEnd: Double
 
         init(_ offsets: [Int], in notes: [ChartNote]) {
             self.offsets = offsets
             end = offsets.reduce(0) { max($0, notes[$1].start + notes[$1].duration) }
+            subtreeEnd = end
         }
     }
 
@@ -18,7 +20,7 @@ struct IndexedChart {
     private(set) var project: ChartProject
     private var positions: [UUID: Int]
     private var blocks: [Block] = []
-    private(set) var lastEnd = 0.0
+    var lastEnd: Double { blocks.isEmpty ? 0 : blocks[blocks.count / 2].subtreeEnd }
 
     init(_ project: ChartProject) {
         self.project = project
@@ -28,8 +30,20 @@ struct IndexedChart {
         for i in stride(from: 0, to: order.count, by: Self.size) {
             let block = Block(Array(order[i...].prefix(Self.size)), in: notes)
             blocks.append(block)
-            lastEnd = max(lastEnd, block.end)
         }
+        refreshEnds(blocks.indices)
+    }
+
+    @discardableResult
+    private mutating func refreshEnds(_ bounds: Range<Int>, changed: Int? = nil) -> Double {
+        guard !bounds.isEmpty else { return 0 }
+        let middle = bounds.lowerBound + bounds.count / 2
+        if let changed, !bounds.contains(changed) { return blocks[middle].subtreeEnd }
+        let left = refreshEnds(bounds.lowerBound..<middle, changed: changed)
+        let right = refreshEnds((middle + 1)..<bounds.upperBound, changed: changed)
+        let latest = max(blocks[middle].end, left, right)
+        blocks[middle].subtreeEnd = latest
+        return latest
     }
 
     /// Returns whether playback needs a new cursor. Editor metadata never retimes notes.
@@ -69,15 +83,18 @@ struct IndexedChart {
     private mutating func removeOffset(_ i: Int) {
         let (b, slot) = lowerBound(project.notes[i].start, offset: i)
         blocks[b].offsets.remove(at: slot)
-        if blocks[b].offsets.isEmpty { blocks.remove(at: b) }
-        else { blocks[b] = Block(blocks[b].offsets, in: project.notes) }
-        lastEnd = blocks.reduce(0) { max($0, $1.end) }
+        if blocks[b].offsets.isEmpty {
+            blocks.remove(at: b)
+            refreshEnds(blocks.indices)
+        } else {
+            blocks[b] = Block(blocks[b].offsets, in: project.notes)
+            refreshEnds(blocks.indices, changed: b)
+        }
     }
 
     private mutating func insertOffset(_ i: Int) {
         let note = project.notes[i]
         let end = note.start + note.duration
-        lastEnd = max(lastEnd, end)
         guard !blocks.isEmpty else {
             blocks.append(Block([i], in: project.notes))
             return
@@ -91,27 +108,41 @@ struct IndexedChart {
             let offsets = blocks[b].offsets
             blocks[b] = Block(Array(offsets.prefix(Self.size)), in: project.notes)
             blocks.insert(Block(Array(offsets.dropFirst(Self.size)), in: project.notes), at: b + 1)
+            refreshEnds(blocks.indices)
+        } else {
+            refreshEnds(blocks.indices, changed: b)
         }
     }
 
     func overlapping(_ window: ClosedRange<Double>) -> [ChartNote] {
-        if window.lowerBound <= 0 && window.upperBound >= lastEnd { return project.notes }
+        guard let first = blocks.first?.offsets.first, let last = blocks.last?.offsets.last,
+              lastEnd >= window.lowerBound, project.notes[first].start <= window.upperBound else { return [] }
+        if window.lowerBound <= project.notes[first].start && window.upperBound >= project.notes[last].start { return project.notes }
         // One bit per source offset restores paint order (also hit tie order)
         // without sorting the matches again in dense windows.
         var matches = [UInt64](repeating: 0, count: (project.notes.count + 63) / 64)
         var count = 0
-        for block in blocks {
-            if block.end < window.lowerBound { continue }
-            if project.notes[block.offsets[0]].start > window.upperBound { break }
-            for i in block.offsets {
-                let note = project.notes[i]
-                if note.start > window.upperBound { break }
-                if note.start + note.duration >= window.lowerBound {
-                    matches[i / 64] |= 1 << (i % 64)
-                    count += 1
+        func visit(_ bounds: Range<Int>) {
+            guard !bounds.isEmpty else { return }
+            let middle = bounds.lowerBound + bounds.count / 2
+            let block = blocks[middle]
+            guard block.subtreeEnd >= window.lowerBound,
+                  project.notes[blocks[bounds.lowerBound].offsets[0]].start <= window.upperBound else { return }
+            visit(bounds.lowerBound..<middle)
+            guard project.notes[block.offsets[0]].start <= window.upperBound else { return }
+            if block.end >= window.lowerBound {
+                for offset in block.offsets {
+                    let note = project.notes[offset]
+                    if note.start > window.upperBound { break }
+                    if note.start + note.duration >= window.lowerBound {
+                        matches[offset / 64] |= 1 << (offset % 64)
+                        count += 1
+                    }
                 }
             }
+            visit((middle + 1)..<bounds.upperBound)
         }
+        visit(blocks.indices)
         var result = [ChartNote]()
         result.reserveCapacity(count)
         for (word, var mask) in matches.enumerated() where mask != 0 {

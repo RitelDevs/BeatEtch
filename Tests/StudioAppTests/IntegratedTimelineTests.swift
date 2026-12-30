@@ -3,12 +3,60 @@ import XCTest
 @testable import StudioApp
 
 final class IntegratedTimelineTests: XCTestCase {
+    @MainActor func testPEZReconstructsTheAuditionedTimelineIncludingPickups() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let audio = folder.appendingPathComponent("demo.wav")
+        try StudioDemo.writeAudio(to: audio)
+        let studio = Studio()
+        studio.setDeviceLatencyMS(95)
+        for (offset, bpm) in [(125, 128.0), (-210, 137.25), (1_125, 120.0), (800, 1.0)] {
+            studio.updateMetadata { project in
+                project = StudioDemo.project
+                project.firstBeatMS = offset
+                project.bpm = bpm
+                project.notes.append(ChartNote(kind: .hold, start: 0.15, duration: 1.333, x: 0.2))
+            }
+            let archive = folder.appendingPathComponent("demo.pez")
+            try PEZExporter.export(project: studio.project, audioURL: audio, destination: archive)
+            let unzip = Process()
+            unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+            unzip.arguments = ["-oq", archive.path, "chart.json", "-d", folder.path]
+            try unzip.run()
+            unzip.waitUntilExit()
+            XCTAssertEqual(unzip.terminationStatus, 0)
+            let data = try Data(contentsOf: folder.appendingPathComponent("chart.json"))
+            let chart = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let meta = try XCTUnwrap(chart["META"] as? [String: Any])
+            let origin = try XCTUnwrap(meta["offset"] as? Int)
+            let tempo = try XCTUnwrap((chart["BPMList"] as? [[String: Any]])?.first?["bpm"] as? Double)
+            let line = try XCTUnwrap((chart["judgeLineList"] as? [[String: Any]])?.first)
+            let exported = try XCTUnwrap(line["notes"] as? [[String: Any]])
+            let playback = Array(IteratorSequence(studio.playbackNotes(in: 0..<30)))
+            XCTAssertEqual(exported.count, playback.count)
+            if offset <= 150 { XCTAssertEqual(origin, offset) }
+            else { XCTAssertLessThanOrEqual(origin, 150) }
+            for (note, expected) in zip(exported, playback) {
+                func seconds(_ key: String) throws -> Double {
+                    let triple = try XCTUnwrap(note[key] as? [Int])
+                    XCTAssertGreaterThanOrEqual(triple[0], 0)
+                    let beats = Double(triple[0]) + Double(triple[1]) / Double(triple[2])
+                    return Double(origin) / 1000 + beats * 60 / tempo
+                }
+                XCTAssertEqual(try seconds("startTime"), expected.start, accuracy: 0.00027)
+                XCTAssertEqual(try seconds("endTime"), expected.start + expected.duration, accuracy: 0.00027)
+                XCTAssertEqual(try XCTUnwrap(note["positionX"] as? Double), (expected.x - 0.5) * 1350, accuracy: 1e-9)
+            }
+        }
+    }
+
     private let plot = CGRect(x: 32, y: 20, width: 800, height: 100)
 
     @MainActor func testTripletAtBarLineAndPencilAcrossPage() async throws {
         let s = Studio()
         s.subdivision = 3
-        s.setRecordingLatency(0.08)
+        s.setDeviceLatencyMS(80)
         s.updateMetadata { $0.firstBeatSeconds = 0.125; $0.bpm = 100 }
         let bar = s.project.grid.time(20)
         s.addNote(at: bar, x: 0.6)

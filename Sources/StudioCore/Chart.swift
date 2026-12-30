@@ -51,6 +51,11 @@ public struct ChartProject: Codable, Equatable, Sendable {
     public var notes: [ChartNote] = []
     // Editor-only metadata. ProjectStore keeps it outside the public v1 chart.
     public var firstBeatSeconds = 0.0
+    public static let supportedFirstBeatMS = -86_400_000...86_400_000
+    public var firstBeatMS: Int {
+        get { Int(exactly: (firstBeatSeconds * 1_000).rounded()) ?? 0 }
+        set { firstBeatSeconds = Double(newValue) / 1_000 }
+    }
     public var grid: BeatGrid { BeatGrid(bpm: bpm, firstBeat: firstBeatSeconds) }
     private enum CodingKeys: String, CodingKey { case title, composer, charter, difficulty, bpm, notes }
 
@@ -145,7 +150,14 @@ public struct GestureRecorder: Sendable {
 }
 
 /// The subdivision is the number of equal grid intervals per beat; zero leaves timing untouched.
-public func quantize(_ note: ChartNote, bpm: Double, subdivision: Int) -> ChartNote {
-    guard ChartProject.supportedTempo.contains(bpm) else { return note }
-    return BeatGrid(bpm: bpm).quantized(note, subdivision: subdivision)
+public func quantize(_ note: ChartNote, bpm: Double, subdivision: Int, firstBeatMS: Int = 0) -> ChartNote {
+    guard ChartProject.supportedTempo.contains(bpm), ChartProject.supportedFirstBeatMS.contains(firstBeatMS) else { return note }
+    return BeatGrid(bpm: bpm, firstBeatMS: firstBeatMS).quantized(note, subdivision: subdivision)
+}
+
+extension ChartNote {
+    static func boundedDuration(from start: Double, to end: Double) -> Double {
+        let length = end - start
+        return start + length > end ? length.nextDown : length
+    }
 }
